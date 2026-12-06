@@ -321,7 +321,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 // STATE & PERSISTENCE
 // ============================================================
 let DB = { films:[], series:[], watchlist:[], sagas:[], watchLog:[], wrappeds:[] };
-const APP_VERSION = 'v4.13.0';
+const APP_VERSION = 'v4.14.0';
 
 function loadDB() {
   try {
@@ -703,19 +703,53 @@ async function tmdbFetchFullSerieDetails(title, years, creators) {
 // (top 20 billed). Works saved before this feature have no cast yet: it is
 // fetched on demand when the tab is opened, or in bulk via "Compléter".
 // ============================================================
-const CAST_LIMIT = 20;
+// How many billed actors are kept per work. Device-local preference (each work
+// costs roughly 120 bytes per actor in the browser's ~5 MB storage), changed
+// from the settings page. 20 was the original fixed value.
+const CAST_LIMIT_OPTIONS = [20, 50, 100, 200];
+const CAST_LIMIT_DEFAULT = 50;
+const CAST_LEGACY_LIMIT = 20; // casts saved before the setting existed were cut here
+function getCastLimit() {
+  const v = parseInt(localStorage.getItem('cinetv_cast_limit'));
+  return CAST_LIMIT_OPTIONS.includes(v) ? v : CAST_LIMIT_DEFAULT;
+}
 function compactMovieCast(credits) {
-  return (credits?.cast||[]).filter(c=>c && c.id && c.name).slice(0, CAST_LIMIT)
+  return (credits?.cast||[]).filter(c=>c && c.id && c.name).slice(0, getCastLimit())
     .map(c=>({id:c.id, name:c.name, character:c.character||'', photo:c.profile_path||''}));
 }
 function compactSerieCast(agg) {
   return (agg?.cast||[]).filter(c=>c && c.id && c.name)
-    .slice().sort((a,b)=>(a.order??9999)-(b.order??9999)).slice(0, CAST_LIMIT)
+    .slice().sort((a,b)=>(a.order??9999)-(b.order??9999)).slice(0, getCastLimit())
     .map(c=>({id:c.id, name:c.name,
       character:(c.roles||[]).slice(0,2).map(r=>r.character).filter(Boolean).join(' / '),
       photo:c.profile_path||'', eps:c.total_episode_count||0}));
 }
 // Only the TMDB-derived fields worth carrying from one record to another.
+function storageUsageText() {
+  const mb = (n)=>(n/1048576).toFixed(1).replace('.',',')+' Mo';
+  const total = JSON.stringify(DB).length;
+  const cast = [...DB.films, ...DB.series].reduce((n,w)=>n+(Array.isArray(w.cast)?JSON.stringify(w.cast).length:0),0);
+  return `Données enregistrées : ${mb(total)} (dont distributions : ${mb(cast)}). Le navigateur autorise souvent environ 5 Mo : si vous approchez, gardez une limite basse.`;
+}
+// Settings handler. Lowering the limit trims what is stored right away (frees
+// space); raising it only applies to new fetches until "Compléter" is run.
+function setCastLimit(value) {
+  const n = parseInt(value);
+  if(!CAST_LIMIT_OPTIONS.includes(n)) return;
+  const before = getCastLimit();
+  localStorage.setItem('cinetv_cast_limit', String(n));
+  let msg = '';
+  if(n < before) {
+    let trimmed = 0;
+    [...DB.films, ...DB.series].forEach(w=>{ if(Array.isArray(w.cast) && w.cast.length > n) { w.cast = w.cast.slice(0, n); w.castChk = n; trimmed++; } });
+    if(trimmed) saveDB();
+    msg = trimmed ? `<br><span style="color:var(--green)">✓ ${trimmed} distribution${trimmed>1?'s':''} réduite${trimmed>1?'s':''} à ${n} acteurs.</span>` : '';
+  } else if(n > before) {
+    msg = `<br><span style="color:var(--gold)">Pour les œuvres déjà enregistrées, lancez « Compléter les films / séries » : leurs distributions seront complétées jusqu'à ${n} acteurs (ou ouvrez l'onglet Distribution d'une œuvre).</span>`;
+  }
+  const info = document.getElementById('cast-limit-info');
+  if(info) info.innerHTML = storageUsageText() + msg;
+}
 function metaFields(m) {
   const o = {};
   if(m && m.tmdbId) o.tmdbId = m.tmdbId;
@@ -723,12 +757,21 @@ function metaFields(m) {
   return o;
 }
 
-// Returns the work's cast, fetching + saving it first if it was never fetched.
-// null = could not be fetched (offline / not found on TMDB).
+// A stored cast shorter than the legacy limit is complete by construction.
+// One that reached it may have been cut: it is re-fetched once per limit value
+// (item.castChk remembers the limit it was last checked against).
+function castMayBeCut(item) {
+  return Array.isArray(item.cast) && item.cast.length >= CAST_LEGACY_LIMIT && item.castChk !== getCastLimit();
+}
+
+// Returns the work's cast, fetching + saving it first if it was never fetched
+// (or may have been cut by a smaller limit).
+// null = could not be fetched (offline / not found on TMDB) and nothing stored.
 async function ensureCast(kind, id) {
   const item = (kind==='film' ? DB.films : DB.series).find(x=>x.id===id);
   if(!item) return null;
-  if(Array.isArray(item.cast)) return item.cast;
+  const have = Array.isArray(item.cast);
+  if(have && !castMayBeCut(item)) return item.cast;
   try {
     let d = null;
     if(kind==='film') {
@@ -738,9 +781,16 @@ async function ensureCast(kind, id) {
       d = item.tmdbId ? await tmdbSeriesDetails(item.tmdbId)
                       : await tmdbFetchFullSerieDetails(item.title, item.years, parseNames(item.creators));
     }
-    if(d && Array.isArray(d.cast)) { item.cast = d.cast; saveDB(); return item.cast; }
+    if(d && Array.isArray(d.cast)) {
+      // Never swap a stored cast for an unrelated one (a title search can pick a
+      // homonym): a longer list is only accepted if it shares at least one actor.
+      if(!have || (d.cast.length > item.cast.length && d.cast.some(c=>item.cast.some(o=>o.id===c.id)))) item.cast = d.cast;
+      if(item.cast.length >= CAST_LEGACY_LIMIT) item.castChk = getCastLimit();
+      saveDB();
+      return item.cast;
+    }
   } catch(e) {}
-  return null;
+  return have ? item.cast : null;
 }
 
 function castPhotoHTML(photo, size) {
@@ -753,7 +803,7 @@ function castPhotoHTML(photo, size) {
 function castListHTML(kind, item) {
   const cast = item.cast || [];
   if(!cast.length) return `<div style="color:var(--text-dim);font-size:13px;padding:12px 0">Aucune distribution disponible sur TMDB pour cette œuvre.</div>`;
-  return `<div class="cast-grid">${cast.map(c=>`
+  return `<div style="font-size:12px;color:var(--text-dim);margin-bottom:8px">${cast.length} acteur${cast.length>1?'s':''}</div><div class="cast-grid">${cast.map(c=>`
     <div class="cast-item" onclick="openActorModal(${c.id},'${kind}','${item.id}')">
       ${castPhotoHTML(c.photo, 44)}
       <div style="min-width:0">
@@ -771,8 +821,9 @@ async function loadCastPane(kind, id) {
   const item = (kind==='film' ? DB.films : DB.series).find(x=>x.id===id);
   const paneId = `cast-pane-${kind}-${id}`;
   if(!item || !document.getElementById(paneId)) return;
-  if(!Array.isArray(item.cast)) {
-    document.getElementById(paneId).innerHTML = `<div class="tmdb-progress">Récupération de la distribution...</div>`;
+  if(!Array.isArray(item.cast) || castMayBeCut(item)) {
+    // No list yet: show a loader. A stored (possibly cut) list stays visible while it is refreshed.
+    if(!Array.isArray(item.cast)) document.getElementById(paneId).innerHTML = `<div class="tmdb-progress">Récupération de la distribution...</div>`;
     const cast = await ensureCast(kind, id);
     const pane = document.getElementById(paneId); // the modal may have been closed meanwhile
     if(!pane) return;
@@ -939,6 +990,7 @@ function actorRankingBodyHTML(mode) {
   if(!withCast) return `<div style="color:var(--text-dim);font-size:13px;padding:8px 0;line-height:1.5">Aucune distribution enregistrée pour l'instant. Ouvrez l'onglet « 👥 Distribution » d'un film ou d'une série, ou lancez « Compléter » dans les paramètres pour récupérer celles de toutes vos œuvres d'un coup.</div>`;
   const top = buildActorRanking(mode);
   const missing = relevant.length - withCast;
+  const cut = relevant.filter(castMayBeCut).length;
   return top.map((a,i)=>{
     const parts = [a.films?`${a.films} film${a.films>1?'s':''}`:'', a.series?`${a.series} série${a.series>1?'s':''}`:''].filter(Boolean).join(' · ');
     return `<div class="actor-rank-row" onclick="openActorModal(${a.id})">
@@ -947,7 +999,8 @@ function actorRankingBodyHTML(mode) {
       <div style="flex:1;min-width:0"><div class="cast-name">${esc(a.name)}</div><div class="cast-role">${parts}</div></div>
       <div style="text-align:right;flex-shrink:0"><div style="font-weight:700;color:var(--gold)">${a.films+a.series}</div><div style="font-size:11px;color:var(--text-dim)">${fmtDuration(a.minutes)}</div></div>
     </div>`;
-  }).join('') + (missing ? `<div style="font-size:11px;color:var(--text-dim);margin-top:10px">${missing} œuvre${missing>1?'s':''} sans distribution enregistrée — non comptée${missing>1?'s':''} (« Compléter » dans les paramètres).</div>` : '');
+  }).join('') + (missing ? `<div style="font-size:11px;color:var(--text-dim);margin-top:10px">${missing} œuvre${missing>1?'s':''} sans distribution enregistrée — non comptée${missing>1?'s':''} (« Compléter » dans les paramètres).</div>` : '')
+  + (cut ? `<div style="font-size:11px;color:var(--text-dim);margin-top:${missing?4:10}px">${cut} œuvre${cut>1?'s ont':' a'} une distribution enregistrée avec une ancienne limite plus basse — « Compléter » dans les paramètres la complète (limite actuelle : ${getCastLimit()} acteurs).</div>` : '');
 }
 function actorRankingCardHTML() {
   const mode = window._actorRankMode || 'all';
@@ -5992,6 +6045,13 @@ function importPage(el) {
       <button class="btn btn-secondary" onclick="backfillInfo('series')">📺 Compléter les séries</button>
       <button class="btn btn-secondary" onclick="fetchAllMissingPosters()">🖼 Récupérer les posters manquants</button>
     </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;font-size:13px">
+      <label for="cast-limit-select" style="color:var(--text)">👥 Acteurs conservés par œuvre</label>
+      <select class="form-select" id="cast-limit-select" style="width:auto;padding:5px 10px;font-size:13px" onchange="setCastLimit(this.value)">
+        ${CAST_LIMIT_OPTIONS.map(n=>`<option value="${n}" ${n===getCastLimit()?'selected':''}>${n}</option>`).join('')}
+      </select>
+    </div>
+    <div id="cast-limit-info" style="color:var(--text-dim);font-size:12px;margin-bottom:14px">${storageUsageText()}</div>
     <div id="genre-backfill-log" style="font-size:13px;max-height:220px;overflow-y:auto"></div>
   </div>
   <div style="margin-top:24px" class="card">
@@ -6123,7 +6183,12 @@ async function backfillInfo(kind) {
         checkField('synopsis', details.synopsis, false);
       }
       // Cast: only filled when missing (never queued as a "conflict").
-      if(details.cast && details.cast.length && !(Array.isArray(item.cast) && item.cast.length)) { item.cast = details.cast; castFilled++; }
+      // Longer lists replace shorter ones only when they share an actor (same work, not a homonym).
+      if(details.cast && details.cast.length) {
+        const had = Array.isArray(item.cast) && item.cast.length;
+        if(!had || (details.cast.length > item.cast.length && details.cast.some(c=>item.cast.some(o=>o.id===c.id)))) { item.cast = details.cast; castFilled++; }
+        if(Array.isArray(item.cast) && item.cast.length >= CAST_LEGACY_LIMIT) item.castChk = getCastLimit();
+      }
     } catch(e) { notFound++; }
     done++;
     log.innerHTML = `<div class="tmdb-progress">${done} / ${items.length} traité(s) — ${found} trouvé(s), ${notFound} non trouvé(s)</div>`;
@@ -6145,7 +6210,7 @@ async function backfillInfo(kind) {
     }
   }
 
-  log.innerHTML = `<span style="color:var(--green)">✓ Terminé : ${found} trouvé(s) sur TMDB, ${notFound} non trouvé(s)${castFilled?`, ${castFilled} distribution(s) ajoutée(s)`:''}${conflicts.length?`, ${conflicts.length} différence(s) ${applyAllApplied?'appliquée(s)':'ignorée(s)'}`:''}.</span>`;
+  log.innerHTML = `<span style="color:var(--green)">✓ Terminé : ${found} trouvé(s) sur TMDB, ${notFound} non trouvé(s)${castFilled?`, ${castFilled} distribution(s) ajoutée(s) ou complétée(s)`:''}${conflicts.length?`, ${conflicts.length} différence(s) ${applyAllApplied?'appliquée(s)':'ignorée(s)'}`:''}.</span>`;
   const cur = document.querySelector('.nav-item.active')?.dataset.page;
   if(cur==='dashboard') render('dashboard');
 }
