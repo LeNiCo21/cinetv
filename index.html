@@ -237,14 +237,6 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 .continue-title{font-weight:600;font-size:14px;}
 .continue-ep{font-size:12px;color:var(--gold);margin-top:3px;}
 .poster-upload-btn{cursor:pointer;}
-.cast-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;}
-.cast-item{display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;cursor:pointer;min-width:0;transition:border-color .15s;}
-.cast-item:hover{border-color:var(--gold);}
-.cast-name{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.cast-role{font-size:12px;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.actor-rank-row{display:flex;align-items:center;gap:12px;padding:8px 6px;border-radius:8px;cursor:pointer;}
-.actor-rank-row:hover{background:var(--surface2);}
-.actor-rank-num{width:22px;text-align:center;font-family:var(--font-display);color:var(--gold);font-size:16px;flex-shrink:0;}
 .dash-split{display:grid;grid-template-columns:1fr 1fr;gap:20px;}
 .dash-side{display:flex;flex-direction:column;gap:16px;}
 .dash-panels-track{display:contents;}
@@ -321,8 +313,20 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 // STATE & PERSISTENCE
 // ============================================================
 let DB = { films:[], series:[], watchlist:[], sagas:[], watchLog:[], wrappeds:[] };
-const APP_VERSION = 'v4.14.0';
+const APP_VERSION = 'v4.15.0';
 
+// The "Distribution" (cast) feature was removed: it stored too much data for the
+// browser's ~5 MB localStorage. Drops whatever earlier versions saved on works,
+// watchlist entries and saga films. Returns how many records were cleaned.
+function stripCastData(data) {
+  let n = 0;
+  const strip = (o)=>{ if(o && ('cast' in o || 'castChk' in o)) { delete o.cast; delete o.castChk; n++; } };
+  (data.films||[]).forEach(strip);
+  (data.series||[]).forEach(strip);
+  (data.watchlist||[]).forEach(strip);
+  (data.sagas||[]).forEach(sg=>(sg.films||[]).forEach(strip));
+  return n;
+}
 function loadDB() {
   try {
     const s = localStorage.getItem('cinetv_db');
@@ -337,6 +341,10 @@ function loadDB() {
     // this, it would read as timestamp 0, making ANY remote file look
     // newer by comparison. This was the root cause of a real data-loss bug.
     if (!DB._lastModified) DB._lastModified = Date.now();
+    // Free the space right away. Written straight to storage (not via saveDB) so
+    // the "last modified" stamp used by Drive sync is not bumped by a cleanup.
+    if (stripCastData(DB)) { try { localStorage.setItem('cinetv_db', JSON.stringify(DB)); } catch(e) {} }
+    try { localStorage.removeItem('cinetv_cast_limit'); } catch(e) {}
   } catch(e) {}
 }
 function saveDB() {
@@ -529,13 +537,11 @@ async function tmdbMovieDetails(id) {
     duration: data.runtime || 0,
     genres,
     overview: data.overview || '',
-    poster: data.poster_path ? 'https://image.tmdb.org/t/p/w300'+data.poster_path : '',
-    tmdbId: id,
-    cast: compactMovieCast(data.credits)
+    poster: data.poster_path ? 'https://image.tmdb.org/t/p/w300'+data.poster_path : ''
   };
 }
 async function tmdbSeriesDetails(id) {
-  const data = await tmdbFetch(`/tv/${id}`, {append_to_response:'aggregate_credits'});
+  const data = await tmdbFetch(`/tv/${id}`);
   const creators = (data.created_by||[]).map(c=>c.name);
   const rawCountries = (data.origin_country||[]).length ? data.origin_country : (data.production_countries||[]).map(c=>c.iso_3166_1);
   const countries = normalizeCountryList(rawCountries);
@@ -559,8 +565,7 @@ async function tmdbSeriesDetails(id) {
     seasonNumbers,
     genres,
     overview: data.overview || '',
-    poster: data.poster_path ? 'https://image.tmdb.org/t/p/w300'+data.poster_path : '',
-    cast: compactSerieCast(data.aggregate_credits)
+    poster: data.poster_path ? 'https://image.tmdb.org/t/p/w300'+data.poster_path : ''
   };
 }
 async function tmdbSeasonDetails(tvId, seasonNumber) {
@@ -645,7 +650,7 @@ async function tmdbFetchFullMovieDetails(title, year, directors) {
   scored.sort((a,b)=>b.s-a.s);
   const best = scored[0];
   if(!best) return null;
-  const details = best.details || await tmdbFetch(`/movie/${best.r.id}`, {append_to_response:'credits'});
+  const details = best.details || await tmdbFetch(`/movie/${best.r.id}`);
   return {
     tmdbId: best.r.id,
     title: details.title || details.original_title || '',
@@ -654,8 +659,7 @@ async function tmdbFetchFullMovieDetails(title, year, directors) {
     countries: normalizeCountryList((details.production_countries||[]).map(c=>c.iso_3166_1)),
     duration: details.runtime || 0,
     genres: (details.genres||[]).map(g=>g.name),
-    synopsis: details.overview || '',
-    cast: compactMovieCast(details.credits)
+    synopsis: details.overview || ''
   };
 }
 
@@ -670,7 +674,7 @@ async function tmdbFetchFullSerieDetails(title, years, creators) {
   });
   for(const cand of scored.slice(0,3)) {
     try {
-      const details = await tmdbFetch(`/tv/${cand.r.id}`, {append_to_response:'aggregate_credits'});
+      const details = await tmdbFetch(`/tv/${cand.r.id}`);
       const tmdbCreators = (details.created_by||[]).map(c=>c.name);
       cand.s += _nameOverlapScore(creators||[], tmdbCreators) * 5;
       cand.details = details;
@@ -680,7 +684,7 @@ async function tmdbFetchFullSerieDetails(title, years, creators) {
   scored.sort((a,b)=>b.s-a.s);
   const best = scored[0];
   if(!best) return null;
-  const details = best.details || await tmdbFetch(`/tv/${best.r.id}`, {append_to_response:'aggregate_credits'});
+  const details = best.details || await tmdbFetch(`/tv/${best.r.id}`);
   const rawCountries = (details.origin_country||[]).length ? details.origin_country : (details.production_countries||[]).map(c=>c.iso_3166_1);
   return {
     tmdbId: best.r.id,
@@ -690,177 +694,18 @@ async function tmdbFetchFullSerieDetails(title, years, creators) {
     platforms: (details.networks||[]).map(n=>n.name),
     episodeDuration: (details.episode_run_time && details.episode_run_time[0]) || 0,
     genres: (details.genres||[]).map(g=>g.name),
-    synopsis: details.overview || '',
-    cast: compactSerieCast(details.aggregate_credits)
+    synopsis: details.overview || ''
   };
 }
 
-// ============================================================
-// DISTRIBUTION (CAST)
-// Per-work "Distribution" tab (films + series), the actor window listing every
-// work of the library an actor appears in, and the dashboard ranking.
-// Cast is stored compactly on each work: [{id, name, character, photo, eps?}]
-// (top 20 billed). Works saved before this feature have no cast yet: it is
-// fetched on demand when the tab is opened, or in bulk via "Compléter".
-// ============================================================
-// How many billed actors are kept per work. Device-local preference (each work
-// costs roughly 120 bytes per actor in the browser's ~5 MB storage), changed
-// from the settings page. 20 was the original fixed value.
-const CAST_LIMIT_OPTIONS = [20, 50, 100, 200];
-const CAST_LIMIT_DEFAULT = 50;
-const CAST_LEGACY_LIMIT = 20; // casts saved before the setting existed were cut here
-function getCastLimit() {
-  const v = parseInt(localStorage.getItem('cinetv_cast_limit'));
-  return CAST_LIMIT_OPTIONS.includes(v) ? v : CAST_LIMIT_DEFAULT;
-}
-function compactMovieCast(credits) {
-  return (credits?.cast||[]).filter(c=>c && c.id && c.name).slice(0, getCastLimit())
-    .map(c=>({id:c.id, name:c.name, character:c.character||'', photo:c.profile_path||''}));
-}
-function compactSerieCast(agg) {
-  return (agg?.cast||[]).filter(c=>c && c.id && c.name)
-    .slice().sort((a,b)=>(a.order??9999)-(b.order??9999)).slice(0, getCastLimit())
-    .map(c=>({id:c.id, name:c.name,
-      character:(c.roles||[]).slice(0,2).map(r=>r.character).filter(Boolean).join(' / '),
-      photo:c.profile_path||'', eps:c.total_episode_count||0}));
-}
-// Only the TMDB-derived fields worth carrying from one record to another.
-function storageUsageText() {
-  const mb = (n)=>(n/1048576).toFixed(1).replace('.',',')+' Mo';
-  const total = JSON.stringify(DB).length;
-  const cast = [...DB.films, ...DB.series].reduce((n,w)=>n+(Array.isArray(w.cast)?JSON.stringify(w.cast).length:0),0);
-  return `Données enregistrées : ${mb(total)} (dont distributions : ${mb(cast)}). Le navigateur autorise souvent environ 5 Mo : si vous approchez, gardez une limite basse.`;
-}
-// Settings handler. Lowering the limit trims what is stored right away (frees
-// space); raising it only applies to new fetches until "Compléter" is run.
-function setCastLimit(value) {
-  const n = parseInt(value);
-  if(!CAST_LIMIT_OPTIONS.includes(n)) return;
-  const before = getCastLimit();
-  localStorage.setItem('cinetv_cast_limit', String(n));
-  let msg = '';
-  if(n < before) {
-    let trimmed = 0;
-    [...DB.films, ...DB.series].forEach(w=>{ if(Array.isArray(w.cast) && w.cast.length > n) { w.cast = w.cast.slice(0, n); w.castChk = n; trimmed++; } });
-    if(trimmed) saveDB();
-    msg = trimmed ? `<br><span style="color:var(--green)">✓ ${trimmed} distribution${trimmed>1?'s':''} réduite${trimmed>1?'s':''} à ${n} acteurs.</span>` : '';
-  } else if(n > before) {
-    msg = `<br><span style="color:var(--gold)">Pour les œuvres déjà enregistrées, lancez « Compléter les films / séries » : leurs distributions seront complétées jusqu'à ${n} acteurs (ou ouvrez l'onglet Distribution d'une œuvre).</span>`;
-  }
-  const info = document.getElementById('cast-limit-info');
-  if(info) info.innerHTML = storageUsageText() + msg;
-}
-function metaFields(m) {
-  const o = {};
-  if(m && m.tmdbId) o.tmdbId = m.tmdbId;
-  if(m && Array.isArray(m.cast)) o.cast = m.cast;
-  return o;
-}
-
-// A stored cast shorter than the legacy limit is complete by construction.
-// One that reached it may have been cut: it is re-fetched once per limit value
-// (item.castChk remembers the limit it was last checked against).
-function castMayBeCut(item) {
-  return Array.isArray(item.cast) && item.cast.length >= CAST_LEGACY_LIMIT && item.castChk !== getCastLimit();
-}
-
-// Returns the work's cast, fetching + saving it first if it was never fetched
-// (or may have been cut by a smaller limit).
-// null = could not be fetched (offline / not found on TMDB) and nothing stored.
-async function ensureCast(kind, id) {
-  const item = (kind==='film' ? DB.films : DB.series).find(x=>x.id===id);
-  if(!item) return null;
-  const have = Array.isArray(item.cast);
-  if(have && !castMayBeCut(item)) return item.cast;
-  try {
-    let d = null;
-    if(kind==='film') {
-      d = item.tmdbId ? await tmdbMovieDetails(item.tmdbId)
-                      : await tmdbFetchFullMovieDetails(item.title, item.year, parseNames(item.directors));
-    } else {
-      d = item.tmdbId ? await tmdbSeriesDetails(item.tmdbId)
-                      : await tmdbFetchFullSerieDetails(item.title, item.years, parseNames(item.creators));
-    }
-    if(d && Array.isArray(d.cast)) {
-      // Never swap a stored cast for an unrelated one (a title search can pick a
-      // homonym): a longer list is only accepted if it shares at least one actor.
-      if(!have || (d.cast.length > item.cast.length && d.cast.some(c=>item.cast.some(o=>o.id===c.id)))) item.cast = d.cast;
-      if(item.cast.length >= CAST_LEGACY_LIMIT) item.castChk = getCastLimit();
-      saveDB();
-      return item.cast;
-    }
-  } catch(e) {}
-  return have ? item.cast : null;
-}
-
-function castPhotoHTML(photo, size) {
-  size = size || 44;
-  return photo
-    ? `<img src="https://image.tmdb.org/t/p/w185${photo}" alt="" loading="lazy" style="width:${size}px;height:${size}px;border-radius:50%;object-fit:cover;flex-shrink:0;background:var(--surface3)">`
-    : `<div style="width:${size}px;height:${size}px;border-radius:50%;background:var(--surface3);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:${Math.round(size*.45)}px;color:var(--text-dim)">👤</div>`;
-}
-
-function castListHTML(kind, item) {
-  const cast = item.cast || [];
-  if(!cast.length) return `<div style="color:var(--text-dim);font-size:13px;padding:12px 0">Aucune distribution disponible sur TMDB pour cette œuvre.</div>`;
-  return `<div style="font-size:12px;color:var(--text-dim);margin-bottom:8px">${cast.length} acteur${cast.length>1?'s':''}</div><div class="cast-grid">${cast.map(c=>`
-    <div class="cast-item" onclick="openActorModal(${c.id},'${kind}','${item.id}')">
-      ${castPhotoHTML(c.photo, 44)}
-      <div style="min-width:0">
-        <div class="cast-name">${esc(c.name)}</div>
-        <div class="cast-role">${esc(c.character||'')}${c.eps?`${c.character?' · ':''}${c.eps} ép.`:''}</div>
-      </div>
-    </div>`).join('')}</div>`;
-}
-
-function castPaneHTML(kind, item) {
-  return `<div id="cast-pane-${kind}-${item.id}">${Array.isArray(item.cast) ? castListHTML(kind, item) : '<div class="tmdb-progress">Récupération de la distribution...</div>'}</div>`;
-}
-
-async function loadCastPane(kind, id) {
-  const item = (kind==='film' ? DB.films : DB.series).find(x=>x.id===id);
-  const paneId = `cast-pane-${kind}-${id}`;
-  if(!item || !document.getElementById(paneId)) return;
-  if(!Array.isArray(item.cast) || castMayBeCut(item)) {
-    // No list yet: show a loader. A stored (possibly cut) list stays visible while it is refreshed.
-    if(!Array.isArray(item.cast)) document.getElementById(paneId).innerHTML = `<div class="tmdb-progress">Récupération de la distribution...</div>`;
-    const cast = await ensureCast(kind, id);
-    const pane = document.getElementById(paneId); // the modal may have been closed meanwhile
-    if(!pane) return;
-    if(cast===null) { pane.innerHTML = `<div style="color:var(--red);font-size:13px;padding:12px 0">Impossible de récupérer la distribution (hors ligne, ou œuvre introuvable sur TMDB).</div>`; return; }
-  }
-  const pane = document.getElementById(paneId);
-  if(pane) pane.innerHTML = castListHTML(kind, item);
-}
-
-// Tabs shared by the film and series detail windows.
-function detailTabsHTML(kind, id, mainLabel) {
-  const active = window._detailTab==='cast' ? 'cast' : 'main';
-  return `<div class="tabs" style="margin-bottom:14px">
-    <button class="tab-btn dt-btn ${active==='main'?'active':''}" data-tab="main" onclick="setDetailTab('${kind}','${id}','main')">${mainLabel}</button>
-    <button class="tab-btn dt-btn ${active==='cast'?'active':''}" data-tab="cast" onclick="setDetailTab('${kind}','${id}','cast')">👥 Distribution</button>
-  </div>`;
-}
-function setDetailTab(kind, id, tab) {
-  window._detailTab = tab; // remembered across in-place refreshes of the series window
-  const root = document.getElementById(`${kind}-detail-body-${id}`);
-  if(!root) return;
-  root.querySelectorAll('.dt-btn').forEach(b=>b.classList.toggle('active', b.dataset.tab===tab));
-  root.querySelectorAll('.dt-pane').forEach(p=>{ p.style.display = p.dataset.tab===tab ? '' : 'none'; });
-  if(tab==='cast') loadCastPane(kind, id);
-}
-
-// ---- Film detail window (also what the history page opens) ----
-function openFilmDetail(id, tab) {
+// ---- Film detail window (what clicking a film in the history page opens) ----
+function openFilmDetail(id) {
   const f = DB.films.find(x=>x.id===id); if(!f) return;
-  window._detailTab = tab || 'main';
   document.getElementById('modal-container').innerHTML = filmDetailModalHTML(f);
-  if(window._detailTab==='cast') loadCastPane('film', id);
 }
 function filmDetailModalHTML(f) {
   const saga = filmSagaOf(f.id);
   const sagaSiblings = saga ? (saga.films||[]).filter(sf=>sf.id!==f.id) : [];
-  const onCast = window._detailTab==='cast';
   return `
   <div class="modal-overlay" id="modal-overlay" onclick="if(event.target.id==='modal-overlay')closeModal()">
     <div class="modal" style="max-width:680px">
@@ -880,145 +725,19 @@ function filmDetailModalHTML(f) {
             ${saga?`<div style="margin-top:6px"><span class="badge badge-gold">${sagaLabel(saga)} ${esc(saga.name)}</span></div>`:''}
           </div>
         </div>
-        ${detailTabsHTML('film', f.id, 'Infos')}
-        <div class="dt-pane" data-tab="main" style="${onCast?'display:none':''}">
-          ${f.synopsis?`<div style="margin-bottom:12px;font-size:13px;color:var(--text-dim);line-height:1.5">${esc(f.synopsis)}</div>`:''}
-          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:16px">
-            <div><div class="form-label">Année</div><div>${esc(f.year||'?')}</div></div>
-            <div><div class="form-label">Pays</div><div>${esc(joinNames(parseNames(f.countries)))||'–'}</div></div>
-            <div><div class="form-label">Durée</div><div>${f.duration?f.duration+' min':'–'}</div></div>
-          </div>
-          <div style="margin-top:10px"><div class="form-label">Genre(s)</div><div>${parseNames(f.genres).length?esc(joinNames(parseNames(f.genres))):'–'}</div></div>
-          ${sagaSiblings.length?`<div style="margin-top:10px"><div class="form-label">Autres films de la ${sagaLabel(saga)} ${esc(saga.name)}</div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">${sagaSiblings.map(sf=>{const seenF=!!DB.films.find(x=>x.id===sf.id);return `<span class="badge ${seenF?'badge-gold':'badge-gray'}">${esc(sf.title)}${sf.year?' ('+sf.year+')':''}</span>`;}).join('')}</div></div>`:''}
-          ${f.notes?`<div style="margin-top:10px"><div class="form-label">Notes</div><div style="color:var(--text-dim);font-size:13px;white-space:pre-wrap">${esc(f.notes)}</div></div>`:''}
+        ${f.synopsis?`<div style="margin-bottom:12px;font-size:13px;color:var(--text-dim);line-height:1.5">${esc(f.synopsis)}</div>`:''}
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:16px">
+          <div><div class="form-label">Année</div><div>${esc(f.year||'?')}</div></div>
+          <div><div class="form-label">Pays</div><div>${esc(joinNames(parseNames(f.countries)))||'–'}</div></div>
+          <div><div class="form-label">Durée</div><div>${f.duration?f.duration+' min':'–'}</div></div>
         </div>
-        <div class="dt-pane" data-tab="cast" style="${onCast?'':'display:none'}">${castPaneHTML('film', f)}</div>
+        <div style="margin-top:10px"><div class="form-label">Genre(s)</div><div>${parseNames(f.genres).length?esc(joinNames(parseNames(f.genres))):'–'}</div></div>
+        ${sagaSiblings.length?`<div style="margin-top:10px"><div class="form-label">Autres films de la ${sagaLabel(saga)} ${esc(saga.name)}</div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">${sagaSiblings.map(sf=>{const seenF=!!DB.films.find(x=>x.id===sf.id);return `<span class="badge ${seenF?'badge-gold':'badge-gray'}">${esc(sf.title)}${sf.year?' ('+sf.year+')':''}</span>`;}).join('')}</div></div>`:''}
+        ${f.notes?`<div style="margin-top:10px"><div class="form-label">Notes</div><div style="color:var(--text-dim);font-size:13px;white-space:pre-wrap">${esc(f.notes)}</div></div>`:''}
       </div>
       <div class="modal-footer"><button class="btn btn-secondary" onclick="closeModal()">Fermer</button></div>
     </div>
   </div>`;
-}
-
-// ---- Actors across the whole library ----
-function collectActors() {
-  const map = new Map();
-  const touch = (c)=>{
-    let a = map.get(c.id);
-    if(!a) { a = {id:c.id, name:c.name, photo:c.photo||'', films:[], series:[]}; map.set(c.id, a); }
-    if(!a.photo && c.photo) a.photo = c.photo;
-    return a;
-  };
-  DB.films.forEach(f=>(f.cast||[]).forEach(c=>touch(c).films.push({item:f, character:c.character})));
-  DB.series.forEach(s=>(s.cast||[]).forEach(c=>touch(c).series.push({item:s, character:c.character})));
-  return map;
-}
-
-function openActorModal(personId, backKind, backId) {
-  const a = collectActors().get(personId); if(!a) return;
-  window._actorBack = backKind ? {kind:backKind, id:backId} : null;
-  const films = a.films.slice().sort((x,y)=>String(y.item.year||'').localeCompare(String(x.item.year||'')));
-  const series = a.series.slice().sort((x,y)=>String(y.item.years||'').localeCompare(String(x.item.years||'')));
-  const filmRows = films.map(({item,character})=>`
-    <div class="media-row"><div class="media-row-main" onclick="openFilmDetail('${item.id}')" style="cursor:pointer">
-      <div class="media-poster-thumb">${item.poster?`<img src="${item.poster}" alt="">`:'🎬'}</div>
-      <div class="media-info"><div class="media-title">${esc(item.title)}</div>
-        <div class="media-meta">${esc(item.year||'?')}${character?' • '+esc(character):''}</div></div>
-    </div></div>`).join('');
-  const serieRows = series.map(({item,character})=>`
-    <div class="media-row"><div class="media-row-main" onclick="openSerieDetailModal('${item.id}')" style="cursor:pointer">
-      <div class="media-poster-thumb">${item.poster?`<img src="${item.poster}" alt="">`:'📺'}</div>
-      <div class="media-info"><div class="media-title">${esc(item.title)}</div>
-        <div class="media-meta">${esc(item.years||'?')}${character?' • '+esc(character):''} • ${serieSeenEps(item)}/${serieTotalEps(item)} ép.</div></div>
-    </div></div>`).join('');
-  const missing = [...DB.films, ...DB.series].filter(w=>!(Array.isArray(w.cast) && w.cast.length)).length;
-  const summary = [a.films.length?`${a.films.length} film${a.films.length>1?'s':''}`:'', a.series.length?`${a.series.length} série${a.series.length>1?'s':''}`:''].filter(Boolean).join(' · ');
-  document.getElementById('modal-container').innerHTML = `
-  <div class="modal-overlay" id="modal-overlay" onclick="if(event.target.id==='modal-overlay')closeModal()">
-    <div class="modal" style="max-width:560px">
-      <div class="modal-header">
-        <div style="display:flex;align-items:center;gap:12px;min-width:0">
-          ${castPhotoHTML(a.photo, 48)}
-          <div style="min-width:0"><div class="modal-title">${esc(a.name)}</div><div style="font-size:12px;color:var(--text-dim)">${summary} dans votre bibliothèque</div></div>
-        </div>
-        <button class="close-btn" onclick="closeModal()">✕</button>
-      </div>
-      <div class="modal-body">
-        ${films.length?`<div class="form-label" style="margin-bottom:6px">🎬 Films</div><div class="media-list" style="margin-bottom:16px">${filmRows}</div>`:''}
-        ${series.length?`<div class="form-label" style="margin-bottom:6px">📺 Séries</div><div class="media-list">${serieRows}</div>`:''}
-        ${missing?`<div style="font-size:11px;color:var(--text-dim);margin-top:14px">${missing} œuvre${missing>1?'s':''} de votre bibliothèque n'${missing>1?'ont':'a'} pas encore de distribution enregistrée — elle${missing>1?'s':''} n'apparaî${missing>1?'ssent':'t'} donc pas ici.</div>`:''}
-      </div>
-      <div class="modal-footer">
-        ${window._actorBack?`<button class="btn btn-secondary" onclick="goBackFromActor()">← Retour</button>`:''}
-        <button class="btn btn-secondary" onclick="closeModal()">Fermer</button>
-      </div>
-    </div>
-  </div>`;
-}
-function goBackFromActor() {
-  const b = window._actorBack;
-  if(!b) { closeModal(); return; }
-  if(b.kind==='film') openFilmDetail(b.id, 'cast');
-  else openSerieDetailModal(b.id, 'cast');
-}
-
-// ---- Dashboard ranking: most-watched actors ----
-// An actor scores one point per work of the library they appear in. Films are
-// all "seen"; a series counts once at least one of its episodes has been seen.
-function buildActorRanking(mode) {
-  const map = new Map();
-  const touch = (c)=>{
-    let a = map.get(c.id);
-    if(!a) { a = {id:c.id, name:c.name, photo:c.photo||'', films:0, series:0, minutes:0}; map.set(c.id, a); }
-    if(!a.photo && c.photo) a.photo = c.photo;
-    return a;
-  };
-  if(mode!=='series') DB.films.forEach(f=>(f.cast||[]).forEach(c=>{ const a=touch(c); a.films++; a.minutes += parseInt(f.duration)||0; }));
-  if(mode!=='films') DB.series.forEach(s=>{
-    if(serieSeenEpsAll(s) <= 0) return;
-    const m = serieSeenMinAll(s);
-    (s.cast||[]).forEach(c=>{ const a=touch(c); a.series++; a.minutes += m; });
-  });
-  return [...map.values()].sort((a,b)=>((b.films+b.series)-(a.films+a.series)) || (b.minutes-a.minutes) || a.name.localeCompare(b.name)).slice(0,10);
-}
-function actorRankingBodyHTML(mode) {
-  const relevant = [
-    ...(mode!=='series' ? DB.films : []),
-    ...(mode!=='films' ? DB.series.filter(s=>serieSeenEpsAll(s)>0) : [])
-  ];
-  const withCast = relevant.filter(w=>Array.isArray(w.cast) && w.cast.length).length;
-  if(!relevant.length) return `<div style="color:var(--text-dim);font-size:13px;padding:8px 0">Rien à classer pour l'instant.</div>`;
-  if(!withCast) return `<div style="color:var(--text-dim);font-size:13px;padding:8px 0;line-height:1.5">Aucune distribution enregistrée pour l'instant. Ouvrez l'onglet « 👥 Distribution » d'un film ou d'une série, ou lancez « Compléter » dans les paramètres pour récupérer celles de toutes vos œuvres d'un coup.</div>`;
-  const top = buildActorRanking(mode);
-  const missing = relevant.length - withCast;
-  const cut = relevant.filter(castMayBeCut).length;
-  return top.map((a,i)=>{
-    const parts = [a.films?`${a.films} film${a.films>1?'s':''}`:'', a.series?`${a.series} série${a.series>1?'s':''}`:''].filter(Boolean).join(' · ');
-    return `<div class="actor-rank-row" onclick="openActorModal(${a.id})">
-      <span class="actor-rank-num">${i+1}</span>
-      ${castPhotoHTML(a.photo, 36)}
-      <div style="flex:1;min-width:0"><div class="cast-name">${esc(a.name)}</div><div class="cast-role">${parts}</div></div>
-      <div style="text-align:right;flex-shrink:0"><div style="font-weight:700;color:var(--gold)">${a.films+a.series}</div><div style="font-size:11px;color:var(--text-dim)">${fmtDuration(a.minutes)}</div></div>
-    </div>`;
-  }).join('') + (missing ? `<div style="font-size:11px;color:var(--text-dim);margin-top:10px">${missing} œuvre${missing>1?'s':''} sans distribution enregistrée — non comptée${missing>1?'s':''} (« Compléter » dans les paramètres).</div>` : '')
-  + (cut ? `<div style="font-size:11px;color:var(--text-dim);margin-top:${missing?4:10}px">${cut} œuvre${cut>1?'s ont':' a'} une distribution enregistrée avec une ancienne limite plus basse — « Compléter » dans les paramètres la complète (limite actuelle : ${getCastLimit()} acteurs).</div>` : '');
-}
-function actorRankingCardHTML() {
-  const mode = window._actorRankMode || 'all';
-  return `<div class="card" id="actor-rank-card" style="margin-top:20px">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-      <div class="card-title" style="margin-bottom:0">🌟 Acteurs les plus vus</div>
-      <div style="display:flex;gap:4px">
-        ${[['all','Tous'],['films','Films'],['series','Séries']].map(([m,l])=>`<button class="btn btn-sm ${mode===m?'btn-primary':'btn-secondary'}" data-mode="${m}" onclick="setActorRankMode('${m}')">${l}</button>`).join('')}
-      </div>
-    </div>
-    <div id="actor-rank-body">${actorRankingBodyHTML(mode)}</div>
-  </div>`;
-}
-function setActorRankMode(mode) {
-  window._actorRankMode = mode;
-  const card = document.getElementById('actor-rank-card'); if(!card) return;
-  card.querySelectorAll('[data-mode]').forEach(b=>{ const on = b.dataset.mode===mode; b.classList.toggle('btn-primary', on); b.classList.toggle('btn-secondary', !on); });
-  document.getElementById('actor-rank-body').innerHTML = actorRankingBodyHTML(mode);
 }
 
 function knownGenres() {
@@ -2456,7 +2175,6 @@ function dashboard(el, actions) {
         </div><!-- end dash-panels-track -->
       </div><!-- end dash-panels -->
     </div>
-    ${actorRankingCardHTML()}
   </div>`;
   // Init swipe + set initial position after render
   requestAnimationFrame(()=>{
@@ -3192,7 +2910,6 @@ function filmRow(f) {
       <div style="margin-top:10px"><div class="form-label">Genre(s)</div><div>${parseNames(f.genres).length?esc(joinNames(parseNames(f.genres))):'–'}</div></div>
       ${sagaSiblings.length?`<div style="margin-top:10px"><div class="form-label">Autres films de la ${sagaLabel(saga)} ${esc(saga.name)}</div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">${sagaSiblings.map(sf=>{const seenF=!!DB.films.find(x=>x.id===sf.id);return `<span class="badge ${seenF?'badge-gold':'badge-gray'}">${esc(sf.title)}${sf.year?' ('+sf.year+')':''}</span>`;}).join('')}</div></div>`:''}
       ${f.notes?`<div style="margin-top:10px"><div class="form-label">Notes</div><div style="color:var(--text-dim);font-size:13px;white-space:pre-wrap">${esc(f.notes)}</div></div>`:''}
-      <div style="margin-top:12px"><button class="btn btn-secondary btn-xs" onclick="openFilmDetail('${f.id}','cast')">👥 Distribution</button></div>
     </div>
   </div>`;
 }
@@ -3396,7 +3113,6 @@ async function applyTmdbMoviePick(picked, dirs, countries, genres) {
   box.innerHTML = `<div class="tmdb-search-wrap"><div class="tmdb-progress">Récupération des informations...</div></div>`;
   try {
     const details = await tmdbMovieDetails(picked.id);
-    window._pickedMeta = {tmdbId: picked.id, cast: details.cast||[]};
     document.getElementById('fm-title').value = details.title;
     document.getElementById('fm-year').value = details.year;
     if(details.duration) document.getElementById('fm-duration').value = details.duration;
@@ -3423,7 +3139,6 @@ async function applyTmdbMoviePick(picked, dirs, countries, genres) {
 
 function openFilmForm(id) {
   window._capturedPoster = undefined;
-  window._pickedMeta = null; // tmdbId + cast of the TMDB result picked in this form
   const film = id ? DB.films.find(f=>f.id===id) : null;
   if(film) window._capturedPoster = film.poster||'';
   const dirs = film ? parseNames(film.directors) : [];
@@ -3518,16 +3233,13 @@ function openFilmForm(id) {
 
     if(film){
       Object.assign(film,{title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,synopsis,poster});
-      if(window._pickedMeta) Object.assign(film, metaFields(window._pickedMeta));
     } else {
       const duplicate = DB.films.find(f=>f.title.trim().toLowerCase()===title.toLowerCase() && f.year===year);
       if(duplicate && !confirm(`Un film "${title}" (${year}) existe déjà. Ajouter quand même ?`)) return false;
       // Reuse the saga placeholder's id so the saga entry becomes this very film (no twin).
       const newId = sagaMatch ? sagaMatch.film.id : uid();
       const finalPoster = poster || (linkKnown && matches.watch.find(w=>w.poster)?.poster) || sagaMatch?.film.poster || '';
-      const wlMeta = linkKnown ? matches.watch.find(w=>w.tmdbId || Array.isArray(w.cast)) : null;
-      const knownMeta = window._pickedMeta || (sagaMatch && (sagaMatch.film.tmdbId || Array.isArray(sagaMatch.film.cast)) ? sagaMatch.film : null) || wlMeta || null;
-      DB.films.push({id:newId,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,synopsis,poster:finalPoster,...metaFields(knownMeta)});
+      DB.films.push({id:newId,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,synopsis,poster:finalPoster});
       if(linkKnown) DB.watchlist = (DB.watchlist||[]).filter(w=>!matches.watch.some(m=>m.id===w.id));
       const watchedToday = document.getElementById('fm-watched-today');
       if(!watchedToday || watchedToday.checked) logWatch({type:'film', filmId:newId, ...(sagaMatch?{sagaId:sagaMatch.saga.id}:{})});
@@ -3696,12 +3408,10 @@ function goToSerie(id) {
 // only the most-used actions (Vu/Non vu all, Abandonner, Supprimer) so the
 // row stays compact instead of growing a long inline panel.
 // ============================================================
-function openSerieDetailModal(id, tab) {
+function openSerieDetailModal(id) {
   const s = DB.series.find(x=>x.id===id);
   if(!s) return;
-  window._detailTab = tab || 'main';
   document.getElementById('modal-container').innerHTML = renderSerieDetailModalHTML(s);
-  if(window._detailTab==='cast') loadCastPane('serie', id);
 }
 
 function renderSerieDetailModalHTML(s) {
@@ -3754,8 +3464,6 @@ function serieDetailBodyHTML(s) {
       <div><div class="form-label">Durée moy. épisode</div><div>${s.episodeDuration||'–'} min</div></div>
       <div><div class="form-label">Genre(s)</div><div>${parseNames(s.genres).length?esc(joinNames(parseNames(s.genres))):'–'}</div></div>
     </div>
-    ${detailTabsHTML('serie', s.id, 'Épisodes')}
-    <div class="dt-pane" data-tab="main" style="${window._detailTab==='cast'?'display:none':''}">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
       <div class="card-title" style="font-size:14px;margin-bottom:0">Saisons & Épisodes</div>
       <div style="display:flex;gap:6px">
@@ -3770,8 +3478,6 @@ function serieDetailBodyHTML(s) {
     </div>` : ''}
     ${(()=>{ const nx=findNextEpisode(s); if(!nx) return ''; const epObj=s.seasons[nx.si]?.episodes[nx.ei]; const label=epObj?.title?`S${nx.s}E${nx.e} — ${epObj.title}`:`S${nx.s}E${nx.e}`; return `<div style="display:flex;align-items:center;gap:10px;background:rgba(232,196,106,.08);border:1px solid rgba(232,196,106,.2);border-radius:8px;padding:8px 12px;margin-bottom:12px"><span style="font-size:12px;color:var(--gold);flex:1">▶ ${esc(label)}</span><button class="btn btn-primary btn-xs" onclick="modalMarkEpSeen('${s.id}',${nx.si},${nx.ei})">✓ Vu</button></div>`; })()}
     <div id="seasons-tree-${s.id}">${seasonsTree(s)}</div>
-    </div>
-    <div class="dt-pane" data-tab="cast" style="${window._detailTab==='cast'?'':'display:none'}">${castPaneHTML('serie', s)}</div>
   `;
 }
 
@@ -3855,9 +3561,7 @@ async function refreshSerieFromTmdb(sid) {
   const originalHTML = btn ? btn.innerHTML : null;
   if(btn){ btn.disabled = true; btn.innerHTML = '⏳'; }
   try {
-    const data = await tmdbFetch(`/tv/${s.tmdbId}`, {append_to_response:'aggregate_credits'});
-    const freshCast = compactSerieCast(data.aggregate_credits);
-    if(freshCast.length) s.cast = freshCast;
+    const data = await tmdbFetch(`/tv/${s.tmdbId}`);
     const creators = (data.created_by||[]).map(c=>c.name);
     const platforms = (data.networks||[]).map(n=>n.name);
     const firstYear = data.first_air_date ? data.first_air_date.slice(0,4) : '';
@@ -4613,7 +4317,6 @@ function openSerieForm(id) {
   const genres = serie ? parseNames(serie.genres) : [];
   let tmdbId = serie ? (serie.tmdbId||null) : null;
   let matchDecision = null; // 'same' | 'separate' once the user answered the "known title" prompt
-  let cast = serie ? serie.cast : undefined; // refreshed when a TMDB result is picked
   let seasons = serie ? JSON.parse(JSON.stringify(serie.seasons||[])).map((sn,i)=>({...sn,_origIdx:i})) : [];
   let specials = serie ? JSON.parse(JSON.stringify(serie.specials||[])) : [];
 
@@ -4742,7 +4445,7 @@ function openSerieForm(id) {
           return e;
         });
       }
-      Object.assign(serie,{title,creators:[...creators],countries:[...countries],platforms:[...platforms],genres:[...genres],tmdbId,years,status,episodeDuration:parseInt(epDur),seasons:cleanSeasons,specials:cleanSpecials,synopsis,poster,...(cast!==undefined?{cast}:{})});
+      Object.assign(serie,{title,creators:[...creators],countries:[...countries],platforms:[...platforms],genres:[...genres],tmdbId,years,status,episodeDuration:parseInt(epDur),seasons:cleanSeasons,specials:cleanSpecials,synopsis,poster});
     } else {
       const duplicate = DB.series.find(s=>s.title.trim().toLowerCase()===title.toLowerCase());
       if(duplicate && !confirm(`Une série "${title}" existe déjà. Ajouter quand même ?`)) return false;
@@ -4752,7 +4455,7 @@ function openSerieForm(id) {
       const wlMatch = linkKnown ? serieMatches.watch : [];
       const finalPoster = poster || wlMatch.find(w=>w.poster)?.poster || '';
       const finalTmdbId = tmdbId || wlMatch.find(w=>w.tmdbId)?.tmdbId || null;
-      DB.series.push({id:newlyCreatedId,title,creators:[...creators],countries:[...countries],platforms:[...platforms],genres:[...genres],tmdbId:finalTmdbId,years,status,episodeDuration:parseInt(epDur),seasons:cleanSeasons,specials:cleanSpecials,synopsis,poster:finalPoster,abandoned:false,lastInteracted:0,...(cast!==undefined?{cast}:(wlMatch.find(w=>Array.isArray(w.cast))?{cast:wlMatch.find(w=>Array.isArray(w.cast)).cast}:{}))});
+      DB.series.push({id:newlyCreatedId,title,creators:[...creators],countries:[...countries],platforms:[...platforms],genres:[...genres],tmdbId:finalTmdbId,years,status,episodeDuration:parseInt(epDur),seasons:cleanSeasons,specials:cleanSpecials,synopsis,poster:finalPoster,abandoned:false,lastInteracted:0});
       if(linkKnown) DB.watchlist = (DB.watchlist||[]).filter(w=>!wlMatch.some(m=>m.id===w.id));
     }
     saveDB(); closeModal();
@@ -4806,7 +4509,6 @@ function openSerieForm(id) {
       genres.length = 0; (details.genres||[]).forEach(g=>genres.push(g));
       renderTags('sm-genres-wrap',genres,'sm-genres-input');
       tmdbId = details.tmdbId;
-      cast = details.cast;
 
       // Now fetch every season's episodes — this is the slow part, show progress.
       box.innerHTML = `<div class="tmdb-search-wrap"><div class="tmdb-progress" id="sm-tmdb-progress">Récupération des saisons (0/${details.seasonNumbers.length})...</div></div>`;
@@ -4939,7 +4641,6 @@ function openWatchlistForm(type, id) {
   let wlEpisodeDuration = item?.episodeDuration || null;
   let wlStatus = item?.status || null;
   let wlSynopsis = item?.synopsis || '';
-  let wlCast = Array.isArray(item?.cast) ? item.cast : undefined;
   window._capturedPoster = undefined;
   if(item) window._capturedPoster = item.poster||'';
   const posterFallback = t==='film' ? '🎬' : '📺';
@@ -4981,7 +4682,6 @@ function openWatchlistForm(type, id) {
       seasons:[...wlSeasons], countries:[...wlCountries], genres:[...wlGenres],
       episodeDuration:wlEpisodeDuration, status:wlStatus, synopsis:wlSynopsis
     } : {};
-    if(wlCast!==undefined) extra.cast = wlCast;
     if(item){ Object.assign(item,{title,year,creators:[...wlCreators],platforms:[...wlPlatforms],notes,tmdbId:wlTmdbId,poster,...extra}); }
     else { DB.watchlist.push({id:uid(),type:t,title,year,creators:[...wlCreators],platforms:[...wlPlatforms],notes,tmdbId:wlTmdbId,poster,...extra}); }
     saveDB(); closeModal();
@@ -5005,14 +4705,12 @@ function openWatchlistForm(type, id) {
       let details;
       if(t==='film') {
         details = await tmdbMovieDetails(picked.id);
-        wlCast = details.cast||[];
         document.getElementById('wl-title').value = details.title;
         document.getElementById('wl-year').value = details.year;
         wlCreators.length = 0; details.directors.forEach(d=>wlCreators.push(d));
         renderTags('wl-creators-wrap',wlCreators,'wl-creators-input');
       } else {
         details = await tmdbSeriesDetails(picked.id);
-        wlCast = details.cast||[];
         document.getElementById('wl-title').value = details.title;
         document.getElementById('wl-year').value = details.years;
         wlCreators.length = 0; details.creators.forEach(c=>wlCreators.push(c));
@@ -5085,8 +4783,7 @@ function convertWatchlist(id) {
       platforms:[...(w.platforms||[])], genres:[...(w.genres||[])], years:w.year||'',
       status: w.status||'encours', episodeDuration: w.episodeDuration||null,
       synopsis: w.synopsis||'', seasons, specials:[], poster:w.poster||'',
-      abandoned:false, lastInteracted:Date.now(), tmdbId:w.tmdbId||null,
-      ...(Array.isArray(w.cast)?{cast:w.cast}:{})
+      abandoned:false, lastInteracted:Date.now(), tmdbId:w.tmdbId||null
     });
     logWatch({type:'episode', serieId:newId, seasonIndex:0, episodeIndex:0});
     saveDB();
@@ -5130,7 +4827,6 @@ function restoreWatchlistIfPending() {
 
 function openWatchlistToFilmForm(w) {
   window._capturedPoster = w.poster||'';
-  window._pickedMeta = (w.tmdbId || Array.isArray(w.cast)) ? {tmdbId:w.tmdbId||null, cast:Array.isArray(w.cast)?w.cast:undefined} : null;
   const dirs=parseNames(w.creators||w.director||[]);
   const countries=[];
   const genres=[];
@@ -5161,7 +4857,7 @@ function openWatchlistToFilmForm(w) {
     const notes=document.getElementById('fm-notes').value.trim();
     const poster=window._capturedPoster||'';
     const newId = uid();
-    DB.films.push({id:newId,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,poster,...metaFields(window._pickedMeta)});
+    DB.films.push({id:newId,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,poster});
     const watchedToday = document.getElementById('fm-watched-today');
     if(!watchedToday || watchedToday.checked) logWatch({type:'film', filmId:newId});
     window._wlPendingConvert = null;
@@ -5174,7 +4870,6 @@ function openWatchlistToFilmForm(w) {
   // that's the whole point of having searched TMDB in the watchlist first.
   if(w.tmdbId) {
     tmdbMovieDetails(w.tmdbId).then(details=>{
-      window._pickedMeta = {tmdbId:w.tmdbId, cast:details.cast||[]};
       if(details.duration) document.getElementById('fm-duration').value = details.duration;
       if(details.countries.length){ countries.length=0; details.countries.forEach(c=>countries.push(c)); renderTags('fm-countries-wrap',countries,'fm-countries-input'); }
       if(details.genres?.length){ genres.length=0; details.genres.forEach(g=>genres.push(g)); renderTags('fm-genres-wrap',genres,'fm-genres-input'); }
@@ -5208,7 +4903,6 @@ function openWatchlistToSerieForm(w) {
   function renderSeasonsEditor() { SeasonsEditor.renderSeasons(); }
 
   let tmdbId = w.tmdbId || null;
-  let serieCast = Array.isArray(w.cast) ? w.cast : undefined;
 
   createModal('Ajouter la série (vue)',`
     <div style="background:rgba(232,196,106,.08);border:1px solid rgba(232,196,106,.2);border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:13px;color:var(--gold)" id="wl2s-banner">
@@ -5269,7 +4963,7 @@ function openWatchlistToSerieForm(w) {
     const cleanSpecials = specials.map(sp=>({seen:false,title:sp.title||'',airdate:sp.airdate||'',duration:sp.duration||null}))
       .sort((a,b)=>{ if(!a.airdate&&!b.airdate) return 0; if(!a.airdate) return 1; if(!b.airdate) return -1; return new Date(a.airdate)-new Date(b.airdate); });
     const newId = uid();
-    DB.series.push({id:newId,title,creators:[...creators],countries:[...countries],platforms:[...platforms],genres:[...genres],years,status,episodeDuration:parseInt(epDur),seasons:cleanSeasons,specials:cleanSpecials,poster,abandoned:false,lastInteracted:Date.now(),tmdbId,...(serieCast!==undefined?{cast:serieCast}:{})});
+    DB.series.push({id:newId,title,creators:[...creators],countries:[...countries],platforms:[...platforms],genres:[...genres],years,status,episodeDuration:parseInt(epDur),seasons:cleanSeasons,specials:cleanSpecials,poster,abandoned:false,lastInteracted:Date.now(),tmdbId});
     logWatch({type:'episode', serieId:newId, seasonIndex:0, episodeIndex:0});
     window._wlPendingConvert = null;
     saveDB(); closeModal();
@@ -5297,7 +4991,6 @@ function openWatchlistToSerieForm(w) {
     (async () => {
       try {
         const details = await tmdbSeriesDetails(w.tmdbId);
-        serieCast = details.cast;
         document.getElementById('sm-status').value = details.status;
         if(details.episodeDuration) document.getElementById('sm-dur').value = details.episodeDuration;
       if(details.overview) { const syn=document.getElementById('sm-synopsis'); if(syn&&!syn.value) syn.value=details.overview; }
@@ -6038,20 +5731,13 @@ function importPage(el) {
   <div style="margin-top:24px" class="card">
     <div class="card-title">🔄 Compléter les informations via TMDB</div>
     <div style="color:var(--text-dim);font-size:13px;margin-bottom:16px">
-      Recherche automatiquement sur TMDB les informations manquantes des films et séries déjà ajoutés (genres, pays, durée, résumé, distribution...), en se basant sur le titre <b style="color:var(--text)">et</b> le(s) réalisateur(s)/créateur(s) pour éviter les confusions entre œuvres homonymes. Seuls les champs vides sont complétés — si TMDB trouve une valeur différente de ce qui est déjà renseigné, vous serez prévenu et pourrez choisir de la remplacer ou non.
+      Recherche automatiquement sur TMDB les informations manquantes des films et séries déjà ajoutés (genres, pays, durée, résumé...), en se basant sur le titre <b style="color:var(--text)">et</b> le(s) réalisateur(s)/créateur(s) pour éviter les confusions entre œuvres homonymes. Seuls les champs vides sont complétés — si TMDB trouve une valeur différente de ce qui est déjà renseigné, vous serez prévenu et pourrez choisir de la remplacer ou non.
     </div>
     <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:10px">
       <button class="btn btn-secondary" onclick="backfillInfo('films')">🎬 Compléter les films</button>
       <button class="btn btn-secondary" onclick="backfillInfo('series')">📺 Compléter les séries</button>
       <button class="btn btn-secondary" onclick="fetchAllMissingPosters()">🖼 Récupérer les posters manquants</button>
     </div>
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;font-size:13px">
-      <label for="cast-limit-select" style="color:var(--text)">👥 Acteurs conservés par œuvre</label>
-      <select class="form-select" id="cast-limit-select" style="width:auto;padding:5px 10px;font-size:13px" onchange="setCastLimit(this.value)">
-        ${CAST_LIMIT_OPTIONS.map(n=>`<option value="${n}" ${n===getCastLimit()?'selected':''}>${n}</option>`).join('')}
-      </select>
-    </div>
-    <div id="cast-limit-info" style="color:var(--text-dim);font-size:12px;margin-bottom:14px">${storageUsageText()}</div>
     <div id="genre-backfill-log" style="font-size:13px;max-height:220px;overflow-y:auto"></div>
   </div>
   <div style="margin-top:24px" class="card">
@@ -6139,7 +5825,7 @@ async function backfillInfo(kind) {
 
   if(!items.length) { log.innerHTML = `<span style="color:var(--text-dim)">Aucun ${kind==='films'?'film':'série'} enregistré.</span>`; return; }
 
-  let done=0, found=0, notFound=0, castFilled=0;
+  let done=0, found=0, notFound=0;
   const conflicts = []; // {item, field, oldVal, newVal} — collected, asked about once at the end
   log.innerHTML = `<div class="tmdb-progress">0 / ${items.length} traité(s)...</div>`;
 
@@ -6182,13 +5868,6 @@ async function backfillInfo(kind) {
         checkField('genres', details.genres, true);
         checkField('synopsis', details.synopsis, false);
       }
-      // Cast: only filled when missing (never queued as a "conflict").
-      // Longer lists replace shorter ones only when they share an actor (same work, not a homonym).
-      if(details.cast && details.cast.length) {
-        const had = Array.isArray(item.cast) && item.cast.length;
-        if(!had || (details.cast.length > item.cast.length && details.cast.some(c=>item.cast.some(o=>o.id===c.id)))) { item.cast = details.cast; castFilled++; }
-        if(Array.isArray(item.cast) && item.cast.length >= CAST_LEGACY_LIMIT) item.castChk = getCastLimit();
-      }
     } catch(e) { notFound++; }
     done++;
     log.innerHTML = `<div class="tmdb-progress">${done} / ${items.length} traité(s) — ${found} trouvé(s), ${notFound} non trouvé(s)</div>`;
@@ -6210,7 +5889,7 @@ async function backfillInfo(kind) {
     }
   }
 
-  log.innerHTML = `<span style="color:var(--green)">✓ Terminé : ${found} trouvé(s) sur TMDB, ${notFound} non trouvé(s)${castFilled?`, ${castFilled} distribution(s) ajoutée(s) ou complétée(s)`:''}${conflicts.length?`, ${conflicts.length} différence(s) ${applyAllApplied?'appliquée(s)':'ignorée(s)'}`:''}.</span>`;
+  log.innerHTML = `<span style="color:var(--green)">✓ Terminé : ${found} trouvé(s) sur TMDB, ${notFound} non trouvé(s)${conflicts.length?`, ${conflicts.length} différence(s) ${applyAllApplied?'appliquée(s)':'ignorée(s)'}`:''}.</span>`;
   const cur = document.querySelector('.nav-item.active')?.dataset.page;
   if(cur==='dashboard') render('dashboard');
 }
@@ -6346,7 +6025,7 @@ async function exportDB(){
   a.download=filename;
   a.click();
 }
-function restoreDB(input){if(!input.files[0]) return;if(!confirm('Remplacer toutes les données ?')) return;const r=new FileReader();r.onload=e=>{try{DB=JSON.parse(e.target.result);saveDB();alert('Données restaurées.');render('dashboard');}catch(ex){alert('Fichier invalide.');}};r.readAsText(input.files[0]);}
+function restoreDB(input){if(!input.files[0]) return;if(!confirm('Remplacer toutes les données ?')) return;const r=new FileReader();r.onload=e=>{try{DB=JSON.parse(e.target.result);stripCastData(DB);saveDB();alert('Données restaurées.');render('dashboard');}catch(ex){alert('Fichier invalide.');}};r.readAsText(input.files[0]);}
 async function fetchAllMissingPosters() {
   const filmsToFetch = DB.films.filter(f=>!f.poster && f.tmdbId);
   const seriesToFetch = DB.series.filter(s=>!s.poster && s.tmdbId);
@@ -6727,7 +6406,7 @@ function openAddFilmToSaga(sagaId, isNewlyCreatedSaga) {
         const duration = document.getElementById('nf-duration-'+bid).value.trim();
         const dirs = window._nfDirs[bid] || [];
         const countries = window._nfCountries[bid] || [];
-        saga.films.push({id:uid(),title,directors:[...dirs],countries:[...countries],genres:[...(window._nfGenres[bid]||[])],year,duration:parseInt(duration)||0,poster:window._nfPosters[bid]||'',unseen:true,...metaFields(window._nfMeta[bid])});
+        saga.films.push({id:uid(),title,directors:[...dirs],countries:[...countries],genres:[...(window._nfGenres[bid]||[])],year,duration:parseInt(duration)||0,poster:window._nfPosters[bid]||'',unseen:true});
         addedAny = true;
       }
     }
@@ -6746,7 +6425,7 @@ function openAddFilmToSaga(sagaId, isNewlyCreatedSaga) {
   window._selectedSagaFilmIds = new Set();
   window._nfBlockIds = [];
   window._nfDirs = {}; window._nfCountries = {};
-  window._nfPosters = {}; window._nfGenres = {}; window._nfMeta = {};
+  window._nfPosters = {}; window._nfGenres = {};
   window._nfBlockCounter = 0;
 
   window.addNfBlock = () => {
@@ -6756,7 +6435,6 @@ function openAddFilmToSaga(sagaId, isNewlyCreatedSaga) {
     window._nfCountries[bid] = [];
     window._nfPosters[bid] = '';
     window._nfGenres[bid] = [];
-    window._nfMeta[bid] = null;
     const container = document.getElementById('nf-blocks-container');
     const isFirst = window._nfBlockIds.length === 1;
     const blockHTML = `
@@ -6796,7 +6474,6 @@ function openAddFilmToSaga(sagaId, isNewlyCreatedSaga) {
         const cs = window._nfCountries[bid]; cs.length = 0; details.countries.forEach(c=>cs.push(c));
         renderTags('nf-countries-wrap-'+bid, cs, 'nf-countries-input-'+bid);
         window._nfGenres[bid] = [...(details.genres||[])];
-        window._nfMeta[bid] = {tmdbId: picked.id, cast: details.cast||[]};
         window._nfPosters[bid] = details.poster || '';
         renderTmdbSearchBox('nf-tmdb-box-'+bid, 'movie', onNfTmdbPick);
         box.insertAdjacentHTML('afterbegin', `<div style="font-size:12px;color:var(--green);margin-bottom:8px">✓ Champs pré-remplis depuis TMDB — vérifiez avant d'enregistrer.</div>`);
@@ -6813,7 +6490,6 @@ function openAddFilmToSaga(sagaId, isNewlyCreatedSaga) {
     delete window._nfCountries[bid];
     delete window._nfPosters[bid];
     delete window._nfGenres[bid];
-    delete window._nfMeta[bid];
     const el = document.getElementById('nf-block-'+bid);
     if(el) el.remove();
   };
@@ -6874,7 +6550,6 @@ function toggleSagaFilmSeen(sagaId, filmId) {
 }
 
 function openSagaFilmCompletionForm(sagaId, filmId) {
-  window._pickedMeta = null;
   const saga=(DB.sagas||[]).find(sg=>sg.id===sagaId); if(!saga) return;
   const sf=saga.films.find(f=>f.id===filmId); if(!sf) return;
   window._capturedPoster = sf.poster||'';
@@ -6937,7 +6612,7 @@ function openSagaFilmCompletionForm(sagaId, filmId) {
 
     // Update the saga's record and add the film to the main collection
     sf.title=title; sf.directors=[...dirs]; sf.countries=[...countries]; sf.genres=[...genres]; sf.year=year; sf.duration=parseInt(duration); sf.poster=poster; sf.unseen=false;
-    DB.films.push({id:sf.id,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,poster,...metaFields(window._pickedMeta || sf)});
+    DB.films.push({id:sf.id,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,poster});
     const watchedToday = document.getElementById('fm-watched-today');
     if(!watchedToday || watchedToday.checked) logWatch({type:'film', filmId:sf.id, sagaId});
     // Sort saga films chronologically
@@ -7351,6 +7026,7 @@ async function handleDriveSyncClick() {
       // likely synced from another device. Confirm with explicit counts.
       if(confirm(`Une version plus récente a été trouvée sur Drive (${remoteCount} éléments, contre ${localCount} ici). Remplacer les données locales par celle-ci ?`)) {
         DB = remoteData;
+        stripCastData(DB);
         saveDB();
         setDriveStatus(`✓ Données reçues de Drive (${remoteCount} él.) — ${getRememberedDriveEmail()||''}`, 'ok');
         render(document.querySelector('.nav-item.active')?.dataset.page || 'dashboard');
