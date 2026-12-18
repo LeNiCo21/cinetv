@@ -144,6 +144,18 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 .stat-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:18px 20px;}
 .stat-val{font-family:var(--font-display);font-size:28px;color:var(--gold);font-weight:700;}
 .stat-label{font-size:12px;color:var(--text-dim);margin-top:2px;}
+.stat-year{font-size:11px;opacity:.6;white-space:nowrap;}
+#bilan-print-root{display:none;}
+@media print{
+  @page{margin:0;}
+  body.printing-bilan, body.printing-bilan html{height:auto!important;overflow:visible!important;display:block!important;}
+  html{background:var(--bg)!important;}
+  body.printing-bilan{background:var(--bg)!important;}
+  body.printing-bilan > *:not(#bilan-print-root){display:none!important;}
+  body.printing-bilan #bilan-print-root{display:block!important;padding:12mm;box-sizing:border-box;}
+  body.printing-bilan *{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  body.printing-bilan #bilan-print-root .card{break-inside:avoid;page-break-inside:avoid;}
+}
 .data-table{width:100%;border-collapse:collapse;font-size:13px;}
 .data-table th{text-align:left;padding:10px 12px;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:var(--text-dim);border-bottom:1px solid var(--border);background:var(--surface2);}
 .data-table td{padding:10px 12px;border-bottom:1px solid var(--border);}
@@ -313,7 +325,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 // STATE & PERSISTENCE
 // ============================================================
 let DB = { films:[], series:[], watchlist:[], sagas:[], watchLog:[], wrappeds:[] };
-const APP_VERSION = 'v4.17.0';
+const APP_VERSION = 'v4.19.1';
 
 // The "Distribution" (cast) feature was removed: it stored too much data for the
 // browser's ~5 MB localStorage. Drops whatever earlier versions saved on works,
@@ -893,14 +905,33 @@ function render(page) {
 }
 render('dashboard');
 
-// Check if bilan is available for the previous year (first open notification)
+// Annual report availability: from Dec 20 (current year) — or, if the app
+// wasn't opened then, from the first open of the new year (previous year).
+// Shown once per year.
+// Also re-checked while the app stays open (installed PWA / tab left open
+// across midnight): every 5 minutes and whenever the app comes back to the front.
 (function checkBilanAvailable() {
+  setTimeout(runBilanCheck, 300);
+  setInterval(runBilanCheck, 5*60*1000);
+  document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) runBilanCheck(); });
+})();
+function runBilanCheck() {
   const now = new Date();
-  const prevYear = now.getFullYear() - 1;
-  const hasPrevBilan = (DB.wrappeds||[]).some(w=>w.year===prevYear);
-  const notifKey = 'cinetv_bilan_notif_'+prevYear;
-  if(hasPrevBilan && !localStorage.getItem(notifKey)) {
-    localStorage.setItem(notifKey, '1');
+  // New calendar year while the app was left open: refresh the "cette année" counters.
+  if(window._bilanTickYear && window._bilanTickYear!==now.getFullYear()) {
+    try { refreshDashboardPreservingState(); } catch(e) {}
+  }
+  window._bilanTickYear = now.getFullYear();
+  try { if(syncAnnualBilan()) persistQuiet(); } catch(e) { console.warn('bilan sync', e); }
+  const notifYear = bilanWindowYear(now)!==null ? now.getFullYear() : now.getFullYear() - 1;
+  const hasBilan = (DB.wrappeds||[]).some(w=>w.year===notifYear);
+  const notifKey = 'cinetv_bilan_notif_'+notifYear;
+  let alreadyShown = false;
+  try { alreadyShown = !!localStorage.getItem(notifKey); } catch(e) {}
+  if(hasBilan && !alreadyShown) {
+    // Don't interrupt a form or a slideshow: try again at the next check.
+    if(document.getElementById('modal-overlay') || document.getElementById('wrapped-reveal-overlay') || document.getElementById('bilan-notif-overlay')) return;
+    try { localStorage.setItem(notifKey, '1'); } catch(e) {}
     setTimeout(()=>{
       const colors = ['#E8C46A','#4a9eff','#ff3d9a','#4ade80','#f87171','#fbbf24'];
       const confetti = Array.from({length:40},(_,i)=>{
@@ -911,17 +942,17 @@ render('dashboard');
         ${confetti}
         <div style="background:var(--surface);border:1px solid var(--gold);border-radius:var(--radius-lg);padding:28px 32px;max-width:380px;text-align:center;position:relative;z-index:1001;animation:completionPop .4s ease-out">
           <div style="font-size:36px;margin-bottom:12px">🎊</div>
-          <div style="font-family:var(--font-display);font-size:20px;color:var(--gold);margin-bottom:8px">Ton bilan ${prevYear} est disponible !</div>
+          <div style="font-family:var(--font-display);font-size:20px;color:var(--gold);margin-bottom:8px">Ton bilan ${notifYear} est disponible !</div>
           <div style="font-size:13px;color:var(--text-dim);margin-bottom:20px">Une année de visionnage résumée en quelques slides. Tu veux y jeter un œil ?</div>
           <div style="display:flex;gap:10px;justify-content:center">
-            <button class="btn btn-primary" onclick="document.getElementById('bilan-notif-overlay').remove();document.querySelector('.nav-item[data-page=wrapped]')?.click()">✨ Voir le bilan</button>
+            <button class="btn btn-primary" onclick="document.getElementById('bilan-notif-overlay').remove();openBilanFromNotif(${notifYear})">✨ Voir le bilan</button>
             <button class="btn btn-secondary" onclick="document.getElementById('bilan-notif-overlay').remove()">Plus tard</button>
           </div>
         </div>
       </div>`);
-    }, 800);
+    }, 500);
   }
-})();
+}
 
 // Show/hide scroll-to-top button
 (function() {
@@ -1041,6 +1072,22 @@ async function fullServiceWorkerReset() {
 function watchLogForYear(year) {
   return DB.watchLog.filter(e => new Date(e.date).getFullYear() === year);
 }
+
+// Counts for the dashboard's "cette année" hints. Same rules as the annual
+// report (buildWrappedData): distinct films / distinct series with at least
+// one episode watched / episode entries, dated in the given calendar year.
+// Nothing to reset on Jan 1: the year simply changes.
+function yearViewCounts(year) {
+  const log = watchLogForYear(year);
+  const films = new Set(), series = new Set();
+  let eps = 0;
+  log.forEach(e=>{
+    if(e.type==='film'){ if(resolveFilmEntry(e)) films.add(e.filmId); }
+    else if(e.type==='episode'){ if(resolveEpisodeEntry(e)){ eps++; series.add(e.serieId); } }
+  });
+  return {films:films.size, series:series.size, eps};
+}
+function yearHintText(n){ return `(${n} cette année)`; }
 
 // Resolve a watchLog episode entry back to its title/duration/serie, safely
 // (the underlying serie/episode might have been edited or deleted since).
@@ -1901,6 +1948,7 @@ function dashboard(el, actions) {
     <button class="btn btn-primary btn-sm" onclick="openSerieForm()">＋ Série</button>`;
   const films = DB.films;
   const allSeries = DB.series;
+  const yearCounts = yearViewCounts(new Date().getFullYear());
 
   const totalFilmMin = films.reduce((a,f)=>a+(parseInt(f.duration)||0),0);
   const filmsByCountry = {};
@@ -2051,7 +2099,7 @@ function dashboard(el, actions) {
           <div class="dash-side" data-dashside="films">
         <div style="font-family:var(--font-display);font-size:20px;color:var(--gold);margin-bottom:4px">🎬 Films</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-          <div class="stat-card"><div class="stat-val" id="stat-films-count">${films.length}</div><div class="stat-label">Films vus</div></div>
+          <div class="stat-card"><div class="stat-val" id="stat-films-count">${films.length}</div><div class="stat-label">Films vus <span class="stat-year" id="stat-films-year">${yearHintText(yearCounts.films)}</span></div></div>
           <div class="stat-card"><div class="stat-val" id="stat-films-dur" style="font-size:18px">${fmtDuration(totalFilmMin)}</div><div class="stat-label">Durée totale</div></div>
         </div>
 
@@ -2110,8 +2158,8 @@ function dashboard(el, actions) {
       <div class="dash-side" data-dashside="series">
         <div style="font-family:var(--font-display);font-size:20px;color:var(--gold);margin-bottom:4px">📺 Séries</div>
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">
-          <div class="stat-card"><div class="stat-val">${allSeries.length}</div><div class="stat-label">Séries</div></div>
-          <div class="stat-card"><div class="stat-val" id="stat-series-eps">${totalSeriesEps}</div><div class="stat-label">Épisodes vus</div></div>
+          <div class="stat-card"><div class="stat-val">${allSeries.length}</div><div class="stat-label">Séries <span class="stat-year" id="stat-series-year">${yearHintText(yearCounts.series)}</span></div></div>
+          <div class="stat-card"><div class="stat-val" id="stat-series-eps">${totalSeriesEps}</div><div class="stat-label">Épisodes vus <span class="stat-year" id="stat-eps-year">${yearHintText(yearCounts.eps)}</span></div></div>
           <div class="stat-card"><div class="stat-val" id="stat-series-dur" style="font-size:15px">${fmtDuration(totalSeriesMin)}</div><div class="stat-label">Durée totale</div></div>
         </div>
 
@@ -2359,6 +2407,10 @@ function updateDashboardSeriesStats() {
   const epsEl = document.getElementById('stat-series-eps');
   const durEl = document.getElementById('stat-series-dur');
   if(!epsEl && !durEl) return;
+  const yc = yearViewCounts(new Date().getFullYear());
+  [['stat-series-year',yc.series],['stat-eps-year',yc.eps],['stat-films-year',yc.films]].forEach(([id,n])=>{
+    const el=document.getElementById(id); if(el) el.textContent=yearHintText(n);
+  });
   if(epsEl) epsEl.textContent = DB.series.reduce((a,s)=>a+serieSeenEpsAll(s),0);
   if(durEl) durEl.textContent = fmtDuration(DB.series.reduce((a,s)=>a+serieSeenMinAll(s),0));
 }
@@ -5304,13 +5356,82 @@ function historyPage(el, actions) {
   draw();
 }
 
-function wrappedPage(el, actions) {
-  const now = new Date();
-  const currentYear = now.getFullYear();
-  // Available only from Dec 31 onward for the current year's recap generation,
-  // but past saved wrappeds remain viewable any time.
-  const canGenerateToday = (now.getMonth()===11 && now.getDate()===31);
+// ---- Annual report lifecycle ---------------------------------------
+// From Dec 20, the current year's bilan exists in the "Bilan annuel" tab
+// without any manual step and follows the data until the year ends. Once
+// the year is over it is rebuilt one last time, then left alone.
+function bilanStartDay() { return 20; } // December 20th
+function bilanWindowYear(now) {
+  now = now || new Date();
+  return (now.getMonth()===11 && now.getDate()>=bilanStartDay()) ? now.getFullYear() : null;
+}
+// Writes the DB without touching _lastModified (a bilan refresh is not a user edit).
+function persistQuiet() {
+  try { localStorage.setItem('cinetv_db', JSON.stringify(DB)); } catch(e) {}
+}
+// Rebuilds (or creates) the bilan of `year`. Returns true if wrappeds changed.
+function rebuildBilan(year, keepOpen) {
+  if(!DB.wrappeds) DB.wrappeds = [];
+  const idx = DB.wrappeds.findIndex(w=>w.year===year);
+  const data = buildWrappedData(year);
+  if(!data) {
+    if(idx>=0 && DB.wrappeds[idx]._open) { DB.wrappeds.splice(idx,1); return true; }
+    return false;
+  }
+  const rec = { year, generatedAt:new Date().toISOString(), data, narrative:buildWrappedNarrative(data) };
+  if(keepOpen) { rec._open = true; rec._sig = DB._lastModified; }
+  if(idx>=0) DB.wrappeds[idx] = rec; else DB.wrappeds.push(rec);
+  return true;
+}
+function syncAnnualBilan() {
+  if(!DB.wrappeds) DB.wrappeds = [];
+  const now = new Date(), year = now.getFullYear();
+  let changed = false;
+  const wy = bilanWindowYear(now);
+  if(wy!==null) {
+    const rec = DB.wrappeds.find(w=>w.year===wy);
+    if(!rec || rec._sig!==DB._lastModified) { if(rebuildBilan(wy, true)) changed = true; }
+  }
+  // Past years still flagged as evolving: one last rebuild, then frozen.
+  DB.wrappeds.slice().forEach(w=>{
+    if(w._open && w.year<year) { rebuildBilan(w.year, false); changed = true; }
+  });
+  // Missed the whole Dec 20–31 period: build last year's bilan in January.
+  if(now.getMonth()===0 && !DB.wrappeds.some(w=>w.year===year-1)) {
+    if(rebuildBilan(year-1, false)) changed = true;
+  }
+  return changed;
+}
+window.openBilanFromNotif = (year) => {
+  document.getElementById('bilan-notif-overlay')?.remove();
+  document.querySelector('.nav-item[data-page=wrapped]')?.click();
+  const rec = (DB.wrappeds||[]).find(w=>w.year===year);
+  if(rec) startWrappedReveal(rec.data, rec.narrative);
+};
+// PDF export through the browser's print dialog ("Enregistrer au format PDF"):
+// no dependency, text stays selectable, long reports paginate properly.
+window.downloadWrappedPDF = (year) => {
+  const rec = (DB.wrappeds||[]).find(w=>w.year===year); if(!rec) return;
+  document.getElementById('bilan-print-root')?.remove();
+  const root = document.createElement('div');
+  root.id = 'bilan-print-root';
+  root.innerHTML = renderWrappedReport(rec.data, rec.narrative);
+  document.body.appendChild(root);
+  document.body.classList.add('printing-bilan');
+  const oldTitle = document.title;
+  document.title = 'Bilan annuel '+year;
+  const cleanup = () => {
+    window.removeEventListener('afterprint', cleanup);
+    document.body.classList.remove('printing-bilan');
+    root.remove();
+    document.title = oldTitle;
+  };
+  window.addEventListener('afterprint', cleanup);
+  setTimeout(()=>window.print(), 60);
+};
 
+function wrappedPage(el, actions) {
+  const currentYear = new Date().getFullYear();
   let viewingYear = null; // null = list view
 
   function draw() {
@@ -5319,24 +5440,18 @@ function wrappedPage(el, actions) {
   }
 
   function drawList() {
+    try { if(syncAnnualBilan()) persistQuiet(); } catch(e) { console.warn('bilan sync', e); }
     actions.innerHTML = '';
     const saved = [...(DB.wrappeds||[])].sort((a,b)=>b.year-a.year);
-    const hasCurrentYearData = watchLogForYear(currentYear).length > 0;
-    const alreadyGenerated = saved.some(w=>w.year===currentYear);
+    const hasCurrent = saved.some(w=>w.year===currentYear);
 
     el.innerHTML = `
     <div class="film-strip" style="margin-bottom:20px"></div>
-    ${canGenerateToday && hasCurrentYearData && !alreadyGenerated ? `
-      <div class="card" style="margin-bottom:20px;border-color:var(--gold-dim)">
-        <div class="card-title">🎁 Votre bilan ${currentYear} est prêt !</div>
-        <div style="color:var(--text-dim);font-size:13px;margin-bottom:14px">Générez votre bilan annuel maintenant. Les données de visionnage de l'année seront ensuite réinitialisées pour ${currentYear+1}.</div>
-        <button class="btn btn-primary" onclick="generateWrapped(${currentYear})">✨ Générer mon bilan ${currentYear}</button>
-      </div>` : ''}
     ${saved.length===0 ? `
       <div style="text-align:center;padding:80px 20px;color:var(--text-dim)">
         <div style="font-size:48px;margin-bottom:16px">🎁</div>
         <div style="font-size:17px;margin-bottom:8px;color:var(--text)">Aucun bilan pour le moment</div>
-        <div style="font-size:14px">Le prochain sera disponible le 31 décembre.</div>
+        <div style="font-size:14px">Le prochain sera disponible le ${bilanStartDay()} décembre.</div>
       </div>
     ` : `
       <div class="card-title" style="font-size:16px;margin-bottom:14px">📚 Bilans disponibles</div>
@@ -5345,35 +5460,32 @@ function wrappedPage(el, actions) {
           <div class="saga-header-row" onclick="viewWrapped(${w.year})" style="cursor:pointer">
             <div>
               <div style="font-family:var(--font-display);font-size:17px;color:var(--gold)">Bilan annuel ${w.year}</div>
-              <div style="font-size:12px;color:var(--text-dim);margin-top:2px">${w.data.filmCount} film(s) • ${w.data.totalEpisodesThisYear} épisode(s) • généré le ${new Date(w.generatedAt).toLocaleDateString('fr-FR')}</div>
+              <div style="font-size:12px;color:var(--text-dim);margin-top:2px">${w.data.filmCount} film(s) • ${w.data.totalEpisodesThisYear} épisode(s)</div>
             </div>
             <span style="color:var(--gold)">▶</span>
           </div>
         `).join('')}
       </div>
-      ${!alreadyGenerated ? `<div style="text-align:center;padding:20px;color:var(--text-dim);font-size:13px;margin-top:10px">Le prochain bilan sera disponible le 31 décembre.</div>` : ''}
+      ${!hasCurrent ? `<div style="text-align:center;padding:20px;color:var(--text-dim);font-size:13px;margin-top:10px">Le prochain bilan sera disponible le ${bilanStartDay()} décembre.</div>` : ''}
     `}`;
   }
 
   function drawSingleWrapped(year) {
     const saved = (DB.wrappeds||[]).find(w=>w.year===year);
     if(!saved) { viewingYear=null; drawList(); return; }
-    actions.innerHTML = `<button class="btn btn-secondary" onclick="backToWrappedList()">← Retour</button>`;
+    // Export is offered once the year is over.
+    actions.innerHTML = `<button class="btn btn-secondary" onclick="backToWrappedList()">← Retour</button>
+      <button class="btn btn-secondary" onclick="replayWrapped(${year})">▶ Présentation</button>
+      ${year<currentYear ? `<button class="btn btn-primary" onclick="downloadWrappedPDF(${year})">⬇️ Télécharger (PDF)</button>` : ''}`;
     el.innerHTML = renderWrappedReport(saved.data, saved.narrative);
   }
 
   window.viewWrapped = (year)=>{ viewingYear=year; draw(); };
   window.backToWrappedList = ()=>{ viewingYear=null; draw(); };
-  window.generateWrapped = (year)=>{
-    const data = buildWrappedData(year);
-    if(!data){ alert("Pas assez de données pour générer un bilan cette année."); return; }
-    const narrative = buildWrappedNarrative(data);
-    if(!confirm(`Générer le bilan ${year} ? Seuls les visionnages enregistrés jusqu'à maintenant seront inclus — tout ce que vous marquerez comme vu après cette génération comptera pour le bilan ${year+1}.`)) return;
-    DB.wrappeds.push({ year, generatedAt: new Date().toISOString(), data, narrative });
-    saveDB();
-    startWrappedReveal(data, narrative);
+  window.replayWrapped = (year)=>{
+    const saved = (DB.wrappeds||[]).find(w=>w.year===year);
+    if(saved) startWrappedReveal(saved.data, saved.narrative);
   };
-
   window._wrappedPageDraw = draw;
   draw();
 }
