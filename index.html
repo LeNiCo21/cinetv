@@ -313,7 +313,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 // STATE & PERSISTENCE
 // ============================================================
 let DB = { films:[], series:[], watchlist:[], sagas:[], watchLog:[], wrappeds:[] };
-const APP_VERSION = 'v4.15.0';
+const APP_VERSION = 'v4.17.0';
 
 // The "Distribution" (cast) feature was removed: it stored too much data for the
 // browser's ~5 MB localStorage. Drops whatever earlier versions saved on works,
@@ -699,6 +699,11 @@ async function tmdbFetchFullSerieDetails(title, years, creators) {
 }
 
 // ---- Film detail window (what clicking a film in the history page opens) ----
+function openFilmFormFromDetail(id) {
+  window._filmDetailOrigin = id;
+  closeModal();
+  openFilmForm(id);
+}
 function openFilmDetail(id) {
   const f = DB.films.find(x=>x.id===id); if(!f) return;
   document.getElementById('modal-container').innerHTML = filmDetailModalHTML(f);
@@ -712,7 +717,7 @@ function filmDetailModalHTML(f) {
       <div class="modal-header">
         <div class="modal-title">${esc(f.title)}</div>
         <div style="display:flex;align-items:center;gap:6px">
-          <button class="btn btn-secondary btn-xs" onclick="openFilmForm('${f.id}')" title="Modifier le film">✏️</button>
+          <button class="btn btn-secondary btn-xs" onclick="openFilmFormFromDetail('${f.id}')" title="Modifier le film">✏️</button>
           <button class="close-btn" onclick="closeModal()">✕</button>
         </div>
       </div>
@@ -732,6 +737,7 @@ function filmDetailModalHTML(f) {
           <div><div class="form-label">Durée</div><div>${f.duration?f.duration+' min':'–'}</div></div>
         </div>
         <div style="margin-top:10px"><div class="form-label">Genre(s)</div><div>${parseNames(f.genres).length?esc(joinNames(parseNames(f.genres))):'–'}</div></div>
+        <div style="margin-top:10px"><div class="form-label">Visionnage</div><div>${(()=>{const we=filmWatchEntry(f.id);return we&&we.date?esc(frDay(isoDay(we.date))):'Date inconnue';})()}</div></div>
         ${sagaSiblings.length?`<div style="margin-top:10px"><div class="form-label">Autres films de la ${sagaLabel(saga)} ${esc(saga.name)}</div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">${sagaSiblings.map(sf=>{const seenF=!!DB.films.find(x=>x.id===sf.id);return `<span class="badge ${seenF?'badge-gold':'badge-gray'}">${esc(sf.title)}${sf.year?' ('+sf.year+')':''}</span>`;}).join('')}</div></div>`:''}
         ${f.notes?`<div style="margin-top:10px"><div class="form-label">Notes</div><div style="color:var(--text-dim);font-size:13px;white-space:pre-wrap">${esc(f.notes)}</div></div>`:''}
       </div>
@@ -2442,7 +2448,7 @@ function openByFilter(type, kind, encodedValue) {
                 <div style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.title)}</div>
                 <div style="font-size:12px;color:var(--text-dim)">${esc(joinNames(parseNames(item.directors)))||'–'}${item.year?' · '+item.year:''}</div>
               </div>
-              <div style="font-size:14px;color:var(--text-dim);flex-shrink:0;margin-left:8px">↗</div>
+              <div style="font-size:14px;color:var(--text-dim);flex-shrink:0;margin-left:8px">▶</div>
             </div>` : `
             <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 4px;border-radius:6px;cursor:pointer;transition:background .15s" onclick="closeModal();openSerieDetailModal('${item.id}')" onmouseover="this.style.background='rgba(255,255,255,.05)'" onmouseout="this.style.background=''">
               <div style="min-width:0;flex:1">
@@ -2479,7 +2485,7 @@ function openFilmsByYear(year) {
                 <div style="font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(f.title)}</div>
                 <div style="font-size:12px;color:var(--text-dim)">${esc(joinNames(parseNames(f.directors)))||'–'}${f.duration ? ' · '+fmtH(parseInt(f.duration)) : ''}</div>
               </div>
-              <div style="font-size:14px;color:var(--text-dim);flex-shrink:0">↗</div>
+              <div style="font-size:14px;color:var(--text-dim);flex-shrink:0">▶</div>
             </div>
           `).join('')}
         </div>`}
@@ -2522,7 +2528,7 @@ function openFilmography(encodedName) {
                 <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.title)}</div>
                 <div style="font-size:12px;color:var(--text-dim)">${item.year||'?'} · <span style="color:var(--gold)">${item.kind==='film'?'Film':'Série'}</span></div>
               </div>
-              <div style="font-size:16px;color:var(--text-dim);flex-shrink:0">${item.kind==='film'?'↗':'▶'}</div>
+              <div style="font-size:16px;color:var(--text-dim);flex-shrink:0">▶</div>
             </div>
           `).join('')}
         </div>`}
@@ -2536,30 +2542,7 @@ function openFilmography(encodedName) {
 
 function navigateToFilm(filmId) {
   closeModal();
-  // Switch to films tab
-  document.querySelectorAll('.nav-item').forEach(x => x.classList.remove('active'));
-  const filmsNav = document.querySelector('[data-page="films"]');
-  if(filmsNav) filmsNav.classList.add('active');
-  document.getElementById('topbar-title').textContent = 'Films';
-  render('films');
-  // Scroll to, flash and expand the film row
-  setTimeout(() => {
-    const row = document.getElementById('frow-' + filmId);
-    if(row) {
-      const content = document.getElementById('content');
-      if(content) {
-        const rowTop = row.offsetTop - content.offsetTop;
-        content.scrollTo({top: rowTop - 80, behavior:'smooth'});
-      } else {
-        row.scrollIntoView({behavior:'smooth', block:'center'});
-      }
-      row.style.transition = 'background 0.3s';
-      row.style.background = 'rgba(232,196,106,0.25)';
-      setTimeout(() => { row.style.background = ''; }, 1200);
-      // Expand the film details
-      toggleFilmExtra(filmId);
-    }
-  }, 150);
+  openFilmDetail(filmId);
 }
 
 function navigateToSerie(serieId) {
@@ -2895,6 +2878,7 @@ function filmRow(f) {
         <div class="media-meta">${parseNames(f.directors).map(d=>`<span style="cursor:pointer;color:var(--gold);text-decoration:underline" onclick="event.stopPropagation();openFilmography('${encodeURIComponent(d)}')">${esc(d)}</span>`).join(', ')||'–'} • ${esc(f.year||'?')} • ${f.duration?f.duration+' min':'–'}</div>
       </div>
       <div class="media-actions" onclick="event.stopPropagation()">
+        <button class="btn btn-secondary btn-xs" onclick="openFilmDetail('${f.id}')" title="Ouvrir la fiche du film">ℹ️</button>
         ${f.tmdbId ? `<button class="btn btn-secondary btn-xs" onclick="fetchTmdbPosterForFilm('${f.id}')" title="Récupérer le poster depuis TMDB">🖼</button>` : `<button class="btn btn-secondary btn-xs" onclick="searchTmdbPosterForFilm('${f.id}')" title="Rechercher un poster sur TMDB">🖼</button>`}
         <button class="btn btn-secondary btn-xs" onclick="openFilmForm('${f.id}')">✏️</button>
         <button class="btn btn-danger btn-xs" onclick="deleteFilm('${f.id}')">🗑</button>
@@ -3080,6 +3064,57 @@ function wireFilmTagInputs(dirs, countries, genres) {
   setupTagInputWithAutocomplete('fm-genres-input','fm-genres-wrap',genres,knownGenres);
 }
 
+// ---- Film watch date -------------------------------------------------
+// A film's viewing is a single watchLog entry. Choices: keep / now / a given
+// day / unknown (= no entry, so it is not counted in history or annual report).
+function isoDay(iso){return String(iso||'').slice(0,10);}
+function frDay(ymd){const m=String(ymd).match(/^(\d{4})-(\d{2})-(\d{2})$/);return m?`${m[3]}/${m[2]}/${m[1]}`:'';}
+function localTodayYMD(){const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+function filmWatchEntry(filmId){return (DB.watchLog||[]).find(e=>e.type==='film'&&e.filmId===filmId)||null;}
+function watchDateFieldHTML(isExisting, entry){
+  const today = localTodayYMD();
+  let opts;
+  if(isExisting){
+    const keepLabel = entry && entry.date ? `Inchangée (${frDay(isoDay(entry.date))})` : 'Date inconnue (inchangée)';
+    opts = `<option value="keep" selected>${keepLabel}</option>
+      <option value="now">À l'instant</option>
+      <option value="date">Choisir une date…</option>
+      ${entry?'<option value="unknown">Date inconnue (retirer du bilan)</option>':''}`;
+  } else {
+    opts = `<option value="now" selected>À l'instant</option>
+      <option value="date">Choisir une date…</option>
+      <option value="unknown">Date inconnue (non compté dans le bilan)</option>`;
+  }
+  return `<div class="form-group">
+    <label class="form-label">Date de visionnage</label>
+    <select class="form-select" id="fm-watch-mode" onchange="onWatchModeChange()">${opts}</select>
+    <input class="form-input" type="date" id="fm-watch-date" max="${today}" value="${today}" style="display:none;margin-top:8px">
+  </div>`;
+}
+window.onWatchModeChange=()=>{
+  const m=document.getElementById('fm-watch-mode'), d=document.getElementById('fm-watch-date');
+  if(m&&d) d.style.display = m.value==='date' ? '' : 'none';
+};
+function readWatchDateChoice(){
+  const m=document.getElementById('fm-watch-mode'), d=document.getElementById('fm-watch-date');
+  return {mode: m?m.value:'keep', date: d?d.value:''};
+}
+function validateWatchDateChoice(c){
+  if(c.mode!=='date') return true;
+  if(!c.date){ alert('Choisissez la date de visionnage.'); return false; }
+  if(c.date>localTodayYMD()){ alert('La date de visionnage ne peut pas être dans le futur.'); return false; }
+  return true;
+}
+function applyFilmWatchDate(filmId, c, extra){
+  if(c.mode==='keep') return;
+  const old=filmWatchEntry(filmId);
+  unlogWatch(e=>e.type==='film'&&e.filmId===filmId);
+  if(c.mode==='unknown') return;
+  const entry={type:'film',filmId,...(old&&old.sagaId?{sagaId:old.sagaId}:{}),...(extra||{})};
+  if(c.mode==='date') entry.date=new Date(c.date+'T12:00:00').toISOString();
+  logWatch(entry);
+}
+
 // Validates the fields shared by every film form (title, director(s), year,
 // duration, country). Toggles .invalid classes and shows the alert itself.
 // Returns {title, year, duration} on success, or null if invalid.
@@ -3138,6 +3173,7 @@ async function applyTmdbMoviePick(picked, dirs, countries, genres) {
 }
 
 function openFilmForm(id) {
+  if(!id) window._filmDetailOrigin = null; // a brand-new film never returns to a film window
   window._capturedPoster = undefined;
   const film = id ? DB.films.find(f=>f.id===id) : null;
   if(film) window._capturedPoster = film.poster||'';
@@ -3192,17 +3228,14 @@ function openFilmForm(id) {
       <label class="form-label">Saga</label>
       <div id="fm-saga-section">${buildFilmSagaSection(film?.id)}</div>
     </div>
-    ${!film ? `<div class="form-group">
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-        <input type="checkbox" id="fm-watched-today" checked>
-        Marquer comme vu aujourd'hui <small style="color:var(--text-dim)">(décochez si vu il y a plus longtemps — ne sera pas compté dans le bilan annuel)</small>
-      </label>
-    </div>` : ''}
+    ${watchDateFieldHTML(!!film, film ? filmWatchEntry(film.id) : null)}
     ${filmPosterFieldHTML(film?.poster||'')}
   `, () => {
     const result = validateFilmFormCommon(dirs, countries);
     if(!result) return false;
     const {title, year, duration} = result;
+    const watchChoice = readWatchDateChoice();
+    if(!validateWatchDateChoice(watchChoice)) return false;
     const notes = document.getElementById('fm-notes').value.trim();
     const synopsis = document.getElementById('fm-synopsis')?.value.trim()||'';
     const poster = window._capturedPoster!==undefined ? window._capturedPoster : (film?.poster||'');
@@ -3233,6 +3266,7 @@ function openFilmForm(id) {
 
     if(film){
       Object.assign(film,{title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,synopsis,poster});
+      applyFilmWatchDate(film.id, watchChoice);
     } else {
       const duplicate = DB.films.find(f=>f.title.trim().toLowerCase()===title.toLowerCase() && f.year===year);
       if(duplicate && !confirm(`Un film "${title}" (${year}) existe déjà. Ajouter quand même ?`)) return false;
@@ -3241,8 +3275,7 @@ function openFilmForm(id) {
       const finalPoster = poster || (linkKnown && matches.watch.find(w=>w.poster)?.poster) || sagaMatch?.film.poster || '';
       DB.films.push({id:newId,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,synopsis,poster:finalPoster});
       if(linkKnown) DB.watchlist = (DB.watchlist||[]).filter(w=>!matches.watch.some(m=>m.id===w.id));
-      const watchedToday = document.getElementById('fm-watched-today');
-      if(!watchedToday || watchedToday.checked) logWatch({type:'film', filmId:newId, ...(sagaMatch?{sagaId:sagaMatch.saga.id}:{})});
+      applyFilmWatchDate(newId, watchChoice, sagaMatch ? {sagaId:sagaMatch.saga.id} : undefined);
     }
     const savedId = film ? film.id : DB.films[DB.films.length-1].id;
 
@@ -3268,6 +3301,8 @@ function openFilmForm(id) {
       }
     }
     saveDB(); closeModal();
+    const originFilmId = window._filmDetailOrigin || null;
+    window._filmDetailOrigin = null;
 
     if(createdSagaId) {
       const sg = DB.sagas.find(x=>x.id===createdSagaId);
@@ -3279,6 +3314,12 @@ function openFilmForm(id) {
     const curPage = document.querySelector('.nav-item.active')?.dataset.page||'films';
     if(curPage==='dashboard') refreshDashboardPreservingState();
     else render(curPage);
+    if(originFilmId) {
+      // Edited from the film window: go back to it. We closed the form above,
+      // so tell handleModalSave not to close again and wipe the window.
+      openFilmDetail(originFilmId);
+      return false;
+    }
   });
   wireFilmTagInputs(dirs, countries, genres);
 
@@ -4843,23 +4884,19 @@ function openWatchlistToFilmForm(w) {
     <div class="form-group"><label class="form-label">Pays *</label><div class="tag-input-wrap" id="fm-countries-wrap" onclick="document.getElementById('fm-countries-input').focus()"><input class="tag-input" id="fm-countries-input" placeholder="Ajouter un pays..."></div></div>
     <div class="form-group"><label class="form-label">Genre(s) <small style="color:var(--text-dim)">(optionnel)</small></label><div class="tag-input-wrap" id="fm-genres-wrap" onclick="document.getElementById('fm-genres-input').focus()"><input class="tag-input" id="fm-genres-input" placeholder="Ajouter..."></div></div>
     <div class="form-group"><label class="form-label">Notes</label><textarea class="form-textarea" id="fm-notes"></textarea></div>
-    <div class="form-group">
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-        <input type="checkbox" id="fm-watched-today" checked>
-        Marquer comme vu aujourd'hui <small style="color:var(--text-dim)">(décochez si vu il y a plus longtemps — ne sera pas compté dans le bilan annuel)</small>
-      </label>
-    </div>
+    ${watchDateFieldHTML(false, null)}
     ${filmPosterFieldHTML(w.poster||'')}
   `,()=>{
     const result = validateFilmFormCommon(dirs, countries);
     if(!result) return false;
     const {title, year, duration} = result;
+    const watchChoice = readWatchDateChoice();
+    if(!validateWatchDateChoice(watchChoice)) return false;
     const notes=document.getElementById('fm-notes').value.trim();
     const poster=window._capturedPoster||'';
     const newId = uid();
     DB.films.push({id:newId,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,poster});
-    const watchedToday = document.getElementById('fm-watched-today');
-    if(!watchedToday || watchedToday.checked) logWatch({type:'film', filmId:newId});
+    applyFilmWatchDate(newId, watchChoice);
     window._wlPendingConvert = null;
     saveDB(); closeModal(); render('films');
   });
@@ -6596,25 +6633,21 @@ function openSagaFilmCompletionForm(sagaId, filmId) {
       <label class="form-label">Notes</label>
       <textarea class="form-textarea" id="fm-notes"></textarea>
     </div>
-    <div class="form-group">
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-        <input type="checkbox" id="fm-watched-today" checked>
-        Marquer comme vu aujourd'hui <small style="color:var(--text-dim)">(décochez si vu il y a plus longtemps — ne sera pas compté dans le bilan annuel)</small>
-      </label>
-    </div>
+    ${watchDateFieldHTML(false, null)}
     ${filmPosterFieldHTML(sf.poster||'')}
   `, () => {
     const result = validateFilmFormCommon(dirs, countries);
     if(!result) return false;
     const {title, year, duration} = result;
+    const watchChoice = readWatchDateChoice();
+    if(!validateWatchDateChoice(watchChoice)) return false;
     const notes = document.getElementById('fm-notes').value.trim();
     const poster = window._capturedPoster!==undefined ? window._capturedPoster : (sf.poster||'');
 
     // Update the saga's record and add the film to the main collection
     sf.title=title; sf.directors=[...dirs]; sf.countries=[...countries]; sf.genres=[...genres]; sf.year=year; sf.duration=parseInt(duration); sf.poster=poster; sf.unseen=false;
     DB.films.push({id:sf.id,title,directors:[...dirs],countries:[...countries],genres:[...genres],year,duration:parseInt(duration),notes,poster});
-    const watchedToday = document.getElementById('fm-watched-today');
-    if(!watchedToday || watchedToday.checked) logWatch({type:'film', filmId:sf.id, sagaId});
+    applyFilmWatchDate(sf.id, watchChoice, {sagaId});
     // Sort saga films chronologically
     saga.films.sort((a,b)=>(parseInt(a.year)||9999)-(parseInt(b.year)||9999));
     saveDB(); closeModal();
@@ -6677,9 +6710,15 @@ function cancelModal(){
   discardEmptyPendingSaga();
   const originSerieId = window._serieDetailOrigin || null;
   window._serieDetailOrigin = null;
+  const originFilmId = window._filmDetailOrigin || null;
+  window._filmDetailOrigin = null;
   closeModal();
   if(originSerieId) {
     openSerieDetailModal(originSerieId);
+    return;
+  }
+  if(originFilmId) {
+    openFilmDetail(originFilmId);
     return;
   }
   if(window._wlDraw) {
