@@ -325,7 +325,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 // STATE & PERSISTENCE
 // ============================================================
 let DB = { films:[], series:[], watchlist:[], sagas:[], watchLog:[], wrappeds:[] };
-const APP_VERSION = 'v4.19.1';
+const APP_VERSION = 'v4.20.0';
 
 // The "Distribution" (cast) feature was removed: it stored too much data for the
 // browser's ~5 MB localStorage. Drops whatever earlier versions saved on works,
@@ -1270,7 +1270,20 @@ function buildWrappedData(year) {
   const sagasCompletedThisYear = sagasTouched.filter(x=>x.watchedThisYear>0 && x.total>0 &&
     x.saga.films.every(sf=>DB.films.find(f=>f.id===sf.id))); // fully seen now
   const sagasStartedNotCompleted = sagasTouched.filter(x=>!sagasCompletedThisYear.includes(x));
-  const biggestSaga = sagasTouched.length ? sagasTouched.reduce((a,b)=>b.total>a.total?b:a).saga : null;
+  // Per-saga detail for the report (primitives only, to keep the stored bilan light):
+  // what was seen THIS year vs. the saga's total, so a big saga with one film this year
+  // is never presented as if it had been watched in full.
+  const sagasDetail = sagasTouched.map(x=>{
+    const thisYear = (x.saga.films||[]).filter(sf=>uniqueFilmIds.includes(sf.id));
+    const seenTotal = (x.saga.films||[]).filter(sf=>DB.films.find(f=>f.id===sf.id)).length;
+    return {
+      name: x.saga.name, total: x.total, seenTotal,
+      watchedThisYear: thisYear.length,
+      titles: thisYear.map(sf=>sf.title+(sf.year?' ('+sf.year+')':'')),
+      minutes: thisYear.reduce((a,sf)=>a+(parseInt(sf.duration)||0),0),
+      completed: sagasCompletedThisYear.some(c=>c.saga.id===x.saga.id)
+    };
+  }).sort((a,b)=>b.watchedThisYear-a.watchedThisYear || b.minutes-a.minutes);
   // "most consumed in time": sum film durations watched this year per saga
   let mostTimeSaga = null, mostTimeSagaMin = -1;
   sagasTouched.forEach(x=>{
@@ -1453,7 +1466,7 @@ function buildWrappedData(year) {
     // section 8
     sagasTouchedCount: sagasTouched.length, sagasCompletedCount: sagasCompletedThisYear.length,
     sagasStartedNotCompletedCount: sagasStartedNotCompleted.length,
-    biggestSaga, mostTimeSaga, mostTimeSagaMin, isolatedFilmsCount, sagaFilmsCount,
+    sagasDetail, mostTimeSaga, mostTimeSagaMin, isolatedFilmsCount, sagaFilmsCount,
     // section 9
     allWorksCount,
     // section 10 — insights personnalisés
@@ -1643,10 +1656,11 @@ function buildWrappedNarrative(d) {
   if(d.longestFilm && d.longestFilm.title && (parseInt(d.longestFilm.duration)||0)>0) {
     highlightCandidates.push({weight:6, text:`Film le plus marquant (le plus long) : ${d.longestFilm.title} (${fmtH(parseInt(d.longestFilm.duration)||0)}).`});
   }
-  if(d.biggestSaga && d.biggestSaga.name && sagaFilmCount(d.biggestSaga)>=2) {
-    highlightCandidates.push({weight:5, text:`Plus grande saga vue : ${sagaLabel(d.biggestSaga)} ${d.biggestSaga.name} (${sagaFilmCount(d.biggestSaga)} films).`});
+  const topSagaDetail = (d.sagasDetail||[])[0];
+  if(topSagaDetail && topSagaDetail.watchedThisYear>=2) {
+    highlightCandidates.push({weight:5, text:`Saga la plus suivie : ${topSagaDetail.watchedThisYear} films de la saga ${topSagaDetail.name} vus cette année.`});
   }
-  if(d.mostTimeSaga && d.mostTimeSaga.name && d.mostTimeSagaMin>0) {
+  if(d.mostTimeSaga && d.mostTimeSaga.name && d.mostTimeSagaMin>0 && (d.sagasDetail||[]).some(x=>x.name===d.mostTimeSaga.name && x.watchedThisYear>=2)) {
     highlightCandidates.push({weight:5, text:`Marathon le plus long : la ${sagaLabel(d.mostTimeSaga).toLowerCase()} ${d.mostTimeSaga.name}, ${fmtDuration(d.mostTimeSagaMin)} cumulées.`});
   }
   if(d.peakMonthShare>=25 && d.maxMonth!==null) {
@@ -5640,16 +5654,35 @@ function buildWrappedSlides(d, narrative) {
     sagaHTML += statPill('Sagas vues', d.sagasTouchedCount);
     sagaHTML += statPill('Complétées', d.sagasCompletedCount);
     sagaHTML += `</div>`;
-    if(d.biggestSaga) sagaHTML += `<div style="padding:12px 14px;background:var(--surface2);border-left:3px solid var(--gold);border-radius:6px;margin-bottom:8px">
-      <div style="font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spacing:1px;margin-bottom:4px">Plus grande saga vue</div>
-      <div style="font-size:15px;font-weight:600">${sagaLabel(d.biggestSaga)} ${esc(d.biggestSaga.name)}</div>
-      <div style="font-size:12px;color:var(--text-dim);margin-top:2px">${sagaFilmCount(d.biggestSaga)} films</div>
-    </div>`;
-    if(d.mostTimeSaga) sagaHTML += `<div style="padding:12px 14px;background:var(--surface2);border-left:3px solid var(--gold-dim);border-radius:6px">
+    const detail = d.sagasDetail || [];
+    if(d.mostTimeSaga) {
+      const mt = detail.find(x=>x.name===d.mostTimeSaga.name);
+      sagaHTML += `<div style="padding:12px 14px;background:var(--surface2);border-left:3px solid var(--gold);border-radius:6px;margin-bottom:12px">
       <div style="font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spacing:1px;margin-bottom:4px">Saga la plus consommée</div>
       <div style="font-size:15px;font-weight:600">${sagaLabel(d.mostTimeSaga)} ${esc(d.mostTimeSaga.name)}</div>
-      <div style="font-size:12px;color:var(--text-dim);margin-top:2px">${fmtDuration(d.mostTimeSagaMin)}</div>
+      <div style="font-size:12px;color:var(--text-dim);margin-top:2px">${mt?mt.watchedThisYear+' film'+(mt.watchedThisYear>1?'s':'')+' cette année • ':''}${fmtDuration(d.mostTimeSagaMin)}</div>
     </div>`;
+    }
+    // Every saga seen this year: what was watched this year, and where it stands overall.
+    if(detail.length) {
+      sagaHTML += `<div style="display:flex;flex-direction:column;gap:12px;margin-top:4px">`;
+      detail.forEach(x=>{
+        const before = Math.max(0, x.seenTotal - x.watchedThisYear);
+        const pctBefore = x.total ? Math.round(before/x.total*100) : 0;
+        const pctYear = x.total ? Math.round(x.watchedThisYear/x.total*100) : 0;
+        const shown = x.titles.slice(0,3).map(esc).join(', ') + (x.titles.length>3 ? ' …' : '');
+        sagaHTML += `<div>
+          <div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;margin-bottom:3px">
+            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:62%">${esc(x.name)}${x.completed?' <span style="color:var(--gold)">✓</span>':''}</span>
+            <span style="color:var(--text-dim);flex-shrink:0">${x.watchedThisYear} film${x.watchedThisYear>1?'s':''} cette année • ${x.seenTotal}/${x.total} vus</span>
+          </div>
+          <div class="progress-bar" style="display:flex"><div class="progress-fill" style="width:${pctBefore}%;background:var(--gold-dim);border-radius:0"></div><div class="progress-fill gold" style="width:${pctYear}%;border-radius:0"></div></div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:3px">${shown}</div>
+        </div>`;
+      });
+      sagaHTML += `</div>
+      <div style="font-size:11px;color:var(--text-dim);margin-top:10px">Barre : <span style="color:var(--gold)">vus cette année</span> • <span style="color:var(--gold-dim)">déjà vus avant</span> — ✓ saga complétée.</div>`;
+    }
     slides.push(wrappedSection('🎞️ Sagas', sagaHTML));
   }
 
