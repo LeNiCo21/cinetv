@@ -325,7 +325,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-ui);display:f
 // STATE & PERSISTENCE
 // ============================================================
 let DB = { films:[], series:[], watchlist:[], sagas:[], watchLog:[], wrappeds:[] };
-const APP_VERSION = 'v4.20.0';
+const APP_VERSION = 'v4.20.1';
 
 // The "Distribution" (cast) feature was removed: it stored too much data for the
 // browser's ~5 MB localStorage. Drops whatever earlier versions saved on works,
@@ -5393,7 +5393,7 @@ function rebuildBilan(year, keepOpen) {
     return false;
   }
   const rec = { year, generatedAt:new Date().toISOString(), data, narrative:buildWrappedNarrative(data) };
-  if(keepOpen) { rec._open = true; rec._sig = DB._lastModified; }
+  if(keepOpen) { rec._open = true; rec._sig = DB._lastModified; rec._ver = APP_VERSION; }
   if(idx>=0) DB.wrappeds[idx] = rec; else DB.wrappeds.push(rec);
   return true;
 }
@@ -5404,7 +5404,7 @@ function syncAnnualBilan() {
   const wy = bilanWindowYear(now);
   if(wy!==null) {
     const rec = DB.wrappeds.find(w=>w.year===wy);
-    if(!rec || rec._sig!==DB._lastModified) { if(rebuildBilan(wy, true)) changed = true; }
+    if(!rec || rec._sig!==DB._lastModified || rec._ver!==APP_VERSION) { if(rebuildBilan(wy, true)) changed = true; }
   }
   // Past years still flagged as evolving: one last rebuild, then frozen.
   DB.wrappeds.slice().forEach(w=>{
@@ -5806,7 +5806,8 @@ function buildWrappedSlides(d, narrative) {
 // as the slideshow, just all stitched together on one scrollable page.
 function renderWrappedReport(d, narrative) {
   const { heroHTML, slides, closingHTML } = buildWrappedSlides(d, narrative);
-  return heroHTML + slides.join('') + closingHTML;
+  // One narrow, centered column (same look as on a phone) instead of stretching across a wide screen.
+  return `<div class="wrapped-report" style="max-width:600px;margin:0 auto">${heroHTML + slides.join('') + closingHTML}</div>`;
 }
 
 // ============================================================
